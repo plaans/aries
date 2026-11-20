@@ -458,6 +458,8 @@ fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
             flags: Default::default(),
         };
 
+        let problem = problem.with_flag("model", "before");
+
         // if let Some(lb) = args.lower_bound {
         //     problem.flags.insert("lb".to_string(), lb.to_string());
         // }
