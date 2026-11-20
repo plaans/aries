@@ -112,6 +112,7 @@ pub type MetricValue = i64;
 pub struct IntermediateResult {
     pub timestamp: Duration,
     pub objective: MetricValue,
+    pub solution: Vec<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -121,7 +122,7 @@ pub struct SolveResult {
     pub runtime: Duration,
     pub objective_value: Option<MetricValue>,
     pub metrics: BTreeMap<SolverMetric, f64>,
-    pub objective_history: Vec<IntermediateResult>,
+    pub history: Vec<IntermediateResult>,
 }
 
 impl SolveResult {
@@ -205,7 +206,7 @@ mod tests {
             runtime: Duration::from_secs(5),
             objective_value: Some(42),
             metrics,
-            objective_history: vec![],
+            history: vec![],
         }
     }
 

@@ -284,6 +284,17 @@ impl TaskVar {
     }
 }
 
+pub fn make_sequence(solution: &Solution, task_vars: &Vec<TaskVar>) -> Vec<usize> {
+    let mut sequence = Vec::new();
+    for task_var in task_vars {
+        if solution.entails(task_var.presence) {
+            sequence.push(task_var.id);
+        }
+    }
+    sequence.sort_by_key(|i| solution.lb(task_vars[*i].start));
+    return sequence;
+}
+
 pub struct Encoding {
     pub num_observations: Var,
     pub task_vars: Vec<TaskVar>,
@@ -387,16 +398,17 @@ fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
 
     let mut solver = Solver::new(model);
     // let mut solver = search::get_solver(solver, &args.search, &encoding);
-    let mut solution_history: Vec<IntermediateResult> = Default::default();
+    let mut history: Vec<IntermediateResult> = Default::default();
 
     let mut best = Option::None;
     let result = solver.maximize_with_callback(
         encoding.num_observations,
         |obj, sol| {
             println!("New solution with objective: {}", obj);
-            solution_history.push(IntermediateResult {
+            history.push(IntermediateResult {
                 timestamp: start_time.elapsed(),
                 objective: obj as i64,
+                solution: make_sequence(sol, &encoding.task_vars),
             });
             best = Some(sol.clone());
         },
@@ -474,7 +486,7 @@ fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
             runtime: start_time.elapsed(),
             objective_value: best.map(|sol| sol.value_of(encoding.num_observations).unwrap() as i64),
             metrics: Default::default(),
-            objective_history: solution_history,
+            history: history,
         }
         .with_metric(
             aries_bench_data::SolverMetric::NumConflicts,
