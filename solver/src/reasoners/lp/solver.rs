@@ -92,10 +92,9 @@ impl PartialEq for Solver {
 }
 
 impl Solver {
-    pub fn new(is_explanation_refined: bool) -> Self {
+    pub fn new(is_explanation_refined: bool, simplex_options: SimplexOptions) -> Self {
         let mut lp = Lp::new(OptimizationDirection::Maximize);
-        // (the crash basis suits the LP's rows, most of which reify a sum with a variable of their own)
-        lp.set_simplex_options(SimplexOptions { crash_basis: true });
+        lp.set_simplex_options(simplex_options);
         Solver {
             lp,
             init_bounds: Vec::new(),

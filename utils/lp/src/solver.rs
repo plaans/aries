@@ -24,6 +24,15 @@ const STALL_PIVOT_LIMIT: usize = 100;
 /// Base magnitude of the anti-degeneracy perturbations. See [`Solver::perturb_obj_coeff`].
 const PERTURBATION: f64 = 1e-6;
 
+/// Number of dual pivots of a window of the adaptive perturbations. See [`Solver::adapt_perturbations`].
+const ADAPT_WINDOW: u64 = 100;
+/// Minimum number of degenerate dual pivots in a window for the adaptive perturbations to grow.
+const ADAPT_MIN_DEGENERATE: u32 = 30;
+/// Factor by which the adaptive perturbations grow.
+const ADAPT_GROWTH: f64 = 10.0;
+/// Factor of their base size up to which the adaptive perturbations grow.
+const ADAPT_MAX_SCALE: f64 = 1000.0;
+
 #[derive(Clone)]
 pub(crate) struct Solver {
     pub(crate) num_vars: usize,
@@ -92,6 +101,18 @@ pub(crate) struct Solver {
     /// a cycle that spans calls must still be broken by refreshing the perturbations.
     stalled_pivots: usize,
     perturb_round: u32,
+
+    /// After how many dual pivots of a feasibility check its perturbations may grow
+    /// (see [`SimplexOptions::adaptive_perturbations_after`]), and their current factor: 1, then multiplied by
+    /// [`ADAPT_GROWTH`] (up to [`ADAPT_MAX_SCALE`]) after each window of such pivots with enough degenerate ones
+    /// (see [`Self::adapt_perturbations`]). It only grows, across checks.
+    adaptive_perturbations_after: Option<u64>,
+    perturbation_scale: f64,
+    /// With adaptive perturbations: the dual pivots of the current feasibility check (which may span several calls
+    /// to [`Self::restore_feasibility`]), and how many of those of its current window of [`ADAPT_WINDOW`] pivots were
+    /// degenerate.
+    check_pivots: u64,
+    adapt_window_degenerate: u32,
 
     // Updated on each pivot
     /// For each var: whether it is basic/non-basic and the corresponding index.
@@ -511,6 +532,10 @@ impl Solver {
             obj_coeffs_perturbed: false,
             stalled_pivots: 0,
             perturb_round: 0,
+            adaptive_perturbations_after: options.adaptive_perturbations_after,
+            perturbation_scale: 1.0,
+            check_pivots: 0,
+            adapt_window_degenerate: 0,
             nb_index: (var_states.iter())
                 .map(|state| match state {
                     VarState::Basic(_) => u32::MAX,
@@ -787,6 +812,18 @@ impl Solver {
     /// 3. stall detection below, which refreshes the perturbations if pivots stop
     ///    improving the objective.
     fn restore_feasibility(&mut self, deadline: Deadline) -> Result<(), Error> {
+        let res = self.restore_feasibility_pivots(deadline);
+        // The check ends, unless it is out of time and goes on at the next call: the adaptive perturbations count
+        // its pivots from 0 again (their size is kept).
+        if !matches!(res, Err(Error::Timeout)) {
+            self.check_pivots = 0;
+            self.adapt_window_degenerate = 0;
+        }
+        res
+    }
+
+    /// The dual simplex pivots of [`Self::restore_feasibility`].
+    fn restore_feasibility_pivots(&mut self, deadline: Deadline) -> Result<(), Error> {
         debug_assert!(self.pending.is_none());
         let obj_str = if self.is_dual_feasible {
             "obj."
@@ -833,7 +870,9 @@ impl Solver {
                 self.calc_col_coeffs(pivot_info.col);
                 self.pivot(&pivot_info)?;
 
-                if self.cur_obj_val > last_obj_val + EPS * (1.0 + last_obj_val.abs()) {
+                let improved = self.cur_obj_val > last_obj_val + EPS * (1.0 + last_obj_val.abs());
+                self.adapt_perturbations(!improved);
+                if improved {
                     self.stalled_pivots = 0;
                 } else {
                     self.stalled_pivots += 1;
@@ -857,6 +896,30 @@ impl Solver {
 
         self.is_primal_feasible = true;
         Ok(())
+    }
+
+    /// Counts a dual pivot of the current check for the adaptive perturbations, if they are on (see
+    /// [`SimplexOptions::adaptive_perturbations_after`]). Past the first pivots of the check, after each window of
+    /// [`ADAPT_WINDOW`] pivots of which [`ADAPT_MIN_DEGENERATE`] or more were degenerate, the perturbations grow by a
+    /// factor [`ADAPT_GROWTH`] (until [`ADAPT_MAX_SCALE`] times their base size): a new, larger round is added on top
+    /// of the current one.
+    fn adapt_perturbations(&mut self, degenerate: bool) {
+        let Some(after) = self.adaptive_perturbations_after else {
+            return;
+        };
+        self.check_pivots += 1;
+        if self.check_pivots <= after {
+            return;
+        }
+        self.adapt_window_degenerate += degenerate as u32;
+        if (self.check_pivots - after).is_multiple_of(ADAPT_WINDOW) {
+            if self.adapt_window_degenerate >= ADAPT_MIN_DEGENERATE && self.perturbation_scale < ADAPT_MAX_SCALE {
+                self.perturbation_scale *= ADAPT_GROWTH;
+                self.perturb_round += 1;
+                self.perturb_obj_coeffs(self.perturb_round);
+            }
+            self.adapt_window_degenerate = 0;
+        }
     }
 
     fn time_elapsed(&self, deadline: Deadline) -> bool {
@@ -1833,8 +1896,11 @@ impl Solver {
         // A perturbation in [PERTURBATION, 2 * PERTURBATION), scaled by the magnitude of
         // the true cost so it stays significant next to large costs, while remaining far
         // above EPS (below which it would be rounded away by tolerance checks).
-        let perturbation =
-            PERTURBATION * (1.0 + x as f64 / (1u64 << 53) as f64) * (1.0 + self.orig_obj_coeffs[var].abs());
+        // (It is also scaled by the factor of the adaptive perturbations, 1 without them.)
+        let perturbation = PERTURBATION
+            * self.perturbation_scale
+            * (1.0 + x as f64 / (1u64 << 53) as f64)
+            * (1.0 + self.orig_obj_coeffs[var].abs());
         let perturbation = match self.nb_var_states[col] {
             NonBasicVarState {
                 at_min: true,
