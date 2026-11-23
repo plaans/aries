@@ -17,6 +17,7 @@ pub struct RealValue(Rational64);
 
 impl RealValue {
     pub const ZERO: RealValue = RealValue(Rational64::ZERO);
+    pub const ONE: RealValue = RealValue(Rational64::ONE);
 
     pub fn new(numer: i64, denom: i64) -> Self {
         RealValue(Rational64::new(numer, denom))

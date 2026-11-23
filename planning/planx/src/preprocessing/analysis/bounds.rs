@@ -135,7 +135,8 @@ impl<'a> NumericBounds<'a> {
         NumericBounds {
             env: &model.env,
             dt_max: crate::preprocessing::intify::temporal_precision(model)
-                .map(|precision| RealValue::new(1, precision.denom_lcm as i64)),
+                .and_then(|precision| precision.scaling())
+                .map(|scaling| RealValue::new(1, scaling as i64)),
             fluents,
         }
     }

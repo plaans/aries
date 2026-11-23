@@ -1,16 +1,42 @@
-use std::{collections::BTreeMap, sync::Arc};
+//! Conversion of a model with real-valued numbers into an equivalent one where all values are integers.
+//!
+//! Each numeric fluent `x` is replaced by `s_x * x` where `s_x` is the smallest integer such that all values
+//! that `x` may take are integers once scaled. Time is scaled similarly, and all expressions are rewritten accordingly.
+//!
+//! The scalings are determined by an analysis ([`NumericPrecision`]) that over-approximates the set of values each
+//! expression may take as the integer multiples of some rational `unit`. If this analysis cannot conclude
+//! (e.g. a division by a fluent whose values are unknown), the transformation fails rather than produce a model
+//! with non-integer values.
+//!
+//! Rewritten expressions may contain divisions (e.g. `(3 * x) / 2`) that are *exact* in all reachable states.
+//! This is notably the case for divisions in the original model, `n / d` being rewritten into `(a * n) / (b * d)`
+//! where `a` and `b` make both operands integer.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use itertools::Itertools;
 use smallvec::smallvec;
 
-use crate::{precision::NumericPrecision, preprocessing::Transformation, *};
+use crate::{
+    precision::NumericPrecision,
+    preprocessing::{Transformation, analysis::expression_roots},
+    *,
+};
 
 type SvPrecisions = RequiredScaling;
 type Scaling = u64;
 
 type ReachableValues = NumericPrecision;
 
-#[derive(Default)]
+/// Maximum number of passes over the model when analysing the values of fluents.
+/// Not reaching a fixed point after this number of passes typically indicates an infinite sequence of
+/// precisions (e.g. `x := x / 2`).
+const MAX_ANALYSIS_PASSES: usize = 32;
+
+#[derive(Default, Clone, PartialEq)]
 struct RequiredScaling {
     fluents: BTreeMap<FluentId, ReachableValues>,
     time: ReachableValues,
@@ -31,22 +57,46 @@ impl RequiredScaling {
         self.time.combine_additive(value.into());
     }
 
+    /// Returns an error if any of the scalings is not representable.
+    fn check_representable(&self, env: &Environment) -> Res<()> {
+        for (fluent, prec) in &self.fluents {
+            if prec.scaling().is_none() {
+                let name = env.fluents.get(*fluent).name();
+                return Message::error(format!("The scaling required for fluent `{name}` overflows.")).failed();
+            }
+        }
+        if self.time.scaling().is_none() {
+            return Message::error("The scaling required for time overflows.").failed();
+        }
+        Ok(())
+    }
+
     fn fluent_precisions(&self) -> impl Iterator<Item = (FluentId, Scaling)> {
-        self.fluents.iter().map(|(f, s)| (*f, s.denom_lcm))
+        self.fluents
+            .iter()
+            .map(|(f, s)| (*f, s.scaling().expect("checked representable")))
     }
 
     fn get(&self, fluent: FluentId) -> Option<ReachableValues> {
         self.fluents.get(&fluent).copied()
     }
 
-    fn precision_of_fluent(&self, fluent: FluentId) -> Option<u64> {
-        self.fluents.get(&fluent).map(|s| s.denom_lcm)
+    /// Scaling factor applied to the fluent (`None` if the fluent is not numeric).
+    fn precision_of_fluent(&self, fluent: FluentId) -> Option<Scaling> {
+        self.fluents
+            .get(&fluent)
+            .map(|s| s.scaling().expect("checked representable"))
+    }
+
+    /// Scaling factor applied to time.
+    fn time_scaling(&self) -> Scaling {
+        self.time.scaling().expect("checked representable")
     }
 
     /// True if no required scaling is required for fluents or time.
     /// Some expression may still need it though (e.g. a goal `x <= 1.7`)
     fn fix_point(&self) -> bool {
-        self.fluent_precisions().all(|(_fluent, scaling)| scaling == 1) && self.time.denom_lcm == 1
+        self.fluent_precisions().all(|(_fluent, scaling)| scaling == 1) && self.time_scaling() == 1
     }
 }
 
@@ -59,7 +109,6 @@ pub fn convert_reals_to_int(model: &Model) -> Res<Model> {
 
     for iter in 0.. {
         // compute by how much fluents need to be scaled to be integer
-        // This initially assumes other fluents are integer, which is why we may need several rounds to get a fix point
         let scalings = compute_required_fluent_scalings(&model)?;
 
         if scalings.fix_point() && iter > 0 {
@@ -71,7 +120,7 @@ pub fn convert_reals_to_int(model: &Model) -> Res<Model> {
                 println!("  {} *= {}", model.env.fluents.get(fid).name(), prec);
             }
         }
-        println!("  time-scale *= {}", scalings.time.denom_lcm);
+        println!("  time-scale *= {}", scalings.time_scaling());
 
         if iter > 3 {
             return Message::error("Could not remove all non-integer values in model.").failed();
@@ -91,7 +140,7 @@ pub fn convert_reals_to_int(model: &Model) -> Res<Model> {
 }
 
 /// Precision required to represent all timestamps of the model, as computed by the first round of
-/// [`convert_reals_to_int`]: the time unit of the integer model divides `1 / precision.denom_lcm`.
+/// [`convert_reals_to_int`]: the time unit of the integer model divides `1 / precision.scaling()`.
 ///
 /// Returns `None` if the precision cannot be determined.
 pub(crate) fn temporal_precision(model: &Model) -> Option<NumericPrecision> {
@@ -101,6 +150,8 @@ pub(crate) fn temporal_precision(model: &Model) -> Option<NumericPrecision> {
 }
 
 /// Looks at all values assigned/added to each numeric fluent to find out what values it can get.
+///
+/// As the values of a fluent may depend on the values of other fluents, this is iterated until a fixed point is reached.
 fn compute_required_fluent_scalings(model: &Model) -> Res<SvPrecisions> {
     // initialize scaling to default value
     let mut scalings: SvPrecisions = Default::default();
@@ -114,36 +165,50 @@ fn compute_required_fluent_scalings(model: &Model) -> Res<SvPrecisions> {
         }
     }
 
-    // characterize the range of values that can be reached by fluents
-    // Since a value only change through an effect (initial or in action) we only need
-    // to characterize those
-    for eff in &model.init {
-        update_precision_required_by_effect(eff, model, &mut scalings)?;
-    }
-    for act in model.actions.iter() {
-        for eff in &act.effects {
+    for _ in 0..MAX_ANALYSIS_PASSES {
+        let previous = scalings.clone();
+        // characterize the range of values that can be reached by fluents
+        // Since a value only change through an effect (initial or in action) we only need
+        // to characterize those
+        for eff in &model.init {
             update_precision_required_by_effect(eff, model, &mut scalings)?;
         }
-        let durations: &[ExprId] = match act.duration {
-            Duration::Fixed(dur) => &[dur],
-            Duration::Bounded(lb, ub) => &[lb, ub],
-            Duration::Instantaneous | Duration::Subtasks => &[],
-        };
-        for &dur in durations {
-            let prec = precision_of_expression(dur, &model.env, &scalings)?;
-            scalings.add_possible_duration(prec);
+        for act in model.actions.iter() {
+            for eff in &act.effects {
+                update_precision_required_by_effect(eff, model, &mut scalings)?;
+            }
+            let durations: &[ExprId] = match act.duration {
+                Duration::Fixed(dur) => &[dur],
+                Duration::Bounded(lb, ub) => &[lb, ub],
+                Duration::Instantaneous | Duration::Subtasks => &[],
+            };
+            for &dur in durations {
+                let prec = precision_of_expression(dur, &model.env, &scalings)?;
+                scalings.add_possible_duration(prec);
+            }
+        }
+        if scalings == previous {
+            scalings.check_representable(&model.env)?;
+            return Ok(scalings);
         }
     }
-    Ok(scalings)
+    Message::error(
+        "Could not determine the precision of numeric fluents (the values of a fluent may become infinitely precise, e.g., if it is repeatedly divided).",
+    )
+    .failed()
 }
 
 fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Model> {
+    let time_scaling = scaling_factors.time_scaling();
+    // Numeric expressions that have been scaled. A numeric expression may not be scaled twice as the scaling is done in place.
+    let mut scaled = HashSet::new();
+
     for eff in &mut model.init {
-        apply_scaling_to_effect(eff, &mut model.env, scaling_factors)?;
+        apply_scaling_to_effect(eff, &mut model.env, scaling_factors, &mut scaled)?;
     }
     for act in model.actions.iter_mut() {
         for eff in &mut act.effects {
-            apply_scaling_to_effect(eff, &mut model.env, scaling_factors)?;
+            apply_scaling_to_effect(eff, &mut model.env, scaling_factors, &mut scaled)?;
         }
 
         let durs: &[ExprId] = match act.duration {
@@ -152,12 +217,18 @@ fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Mode
             Duration::Bounded(lb, ub) => &[lb, ub],
         };
         for &dur in durs {
-            apply_scaling(dur, scaling_factors.time.denom_lcm, &mut model.env, scaling_factors)?;
+            scale_root(dur, time_scaling, &mut model.env, scaling_factors, &mut scaled)?;
         }
     }
 
-    for e in get_expr_to_scale(&model) {
-        normalize(e, &mut model.env, scaling_factors)?;
+    // normalize all boolean expressions of the model (conditions, goals, constraints, preferences, ...).
+    // Note that the same boolean expression may appear in several places (e.g. the condition of a conditional effect
+    // with several sub-effects) but must be normalized only once.
+    let mut normalized = HashSet::new();
+    for (e, _) in expression_roots(&model) {
+        if !model.env.node(e).tpe().is_numeric() && normalized.insert(e) {
+            normalize(e, &mut model.env, scaling_factors)?;
+        }
     }
     // iterator over all goal expressions (from normal goals or in preferences)
     let goals_expressions = model
@@ -171,7 +242,7 @@ fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Mode
             | SimpleGoal::SometimeDuring(time_interval, ..)
             | SimpleGoal::AtMostOnceDuring(time_interval, ..) => scale_interval(time_interval, scaling_factors),
             SimpleGoal::SometimeBefore { .. } | SimpleGoal::SometimeAfter { .. } => {}
-            SimpleGoal::AlwaysWithin { delay, .. } => *delay *= scaling_factors.time.denom_lcm as i64,
+            SimpleGoal::AlwaysWithin { delay, .. } => *delay *= time_scaling as i64,
         }
     }
 
@@ -181,14 +252,14 @@ fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Mode
             Metric::Maximize(e) => *e,
             Metric::Minimize(e) => *e,
         };
-        let prec = precision_of_expression(expr, &model.env, scaling_factors)?.denom_lcm;
-        apply_scaling(expr, prec, &mut model.env, scaling_factors)?;
+        let prec = scaling_of_expression(expr, &model.env, scaling_factors)?;
+        scale_root(expr, prec, &mut model.env, scaling_factors, &mut scaled)?;
         objective_scalings.push(prec);
     }
     model.required_temporal_precision = NumericPrecision::INTEGER; // TODO: sanity check
     model.transformations.push(Arc::new(IntifyTransformation {
         objective_scalings,
-        time_scaling: scaling_factors.time.denom_lcm,
+        time_scaling,
     }));
 
     Ok(model)
@@ -199,7 +270,7 @@ fn scale_interval(itv: &mut TimeInterval, scalings: &SvPrecisions) {
     scale_time(&mut itv.end, scalings);
 }
 fn scale_time(t: &mut Timestamp, scalings: &SvPrecisions) {
-    t.delay *= scalings.time.denom_lcm as i64
+    t.delay *= scalings.time_scaling() as i64
 }
 
 /// Denotes the intification transformation (converting all reals to ints) that was applied.
@@ -251,36 +322,7 @@ impl Transformation for IntifyTransformation {
     }
 }
 
-/// Returns a collection of all top-level expressions in the model that we should scale.
-fn get_expr_to_scale(model: &Model) -> Vec<ExprId> {
-    let mut exprs = Vec::with_capacity(64);
-
-    for g in &model.goals {
-        match g.goal_expression {
-            // FIXME: scale timings
-            SimpleGoal::HoldsDuring(_, expr_id, ..)
-            | SimpleGoal::SometimeDuring(_, expr_id, ..)
-            | SimpleGoal::AtMostOnceDuring(_, expr_id, ..) => exprs.push(expr_id),
-            SimpleGoal::SometimeBefore { when, then }
-            | SimpleGoal::SometimeAfter { when, then }
-            | SimpleGoal::AlwaysWithin { when, then, .. } => {
-                exprs.push(when);
-                exprs.push(then);
-            }
-        }
-    }
-    for a in model.actions.iter() {
-        for c in &a.conditions {
-            exprs.push(c.cond);
-        }
-        for e in &a.effects {
-            e.effect_expression.condition.iter().for_each(|c| exprs.push(*c));
-        }
-    }
-    exprs
-}
-
-/// Given an effect
+/// Given an effect, updates the possible values of its fluent (and of time).
 fn update_precision_required_by_effect(eff: &Effect, model: &Model, scalings: &mut SvPrecisions) -> Res<()> {
     // quantification is irrelevant for precision analysis, so just ignore it
     let eff = &eff.effect_expression;
@@ -306,7 +348,7 @@ fn update_precision_required_by_effect(eff: &Effect, model: &Model, scalings: &m
     Ok(())
 }
 
-/// Given an arbitrary numeric expression determines its least value it should be multplied to to become integer.
+/// Given an arbitrary numeric expression, characterizes the values it may take.
 fn precision_of_expression(expr_id: ExprId, env: &Environment, scalings: &SvPrecisions) -> Res<ReachableValues> {
     use Fun::*;
     let expr = env.node(expr_id);
@@ -315,30 +357,33 @@ fn precision_of_expression(expr_id: ExprId, env: &Environment, scalings: &SvPrec
         Expr::StateVariable(fluent_id, _) => scalings.get(*fluent_id).ok_or(expr.invalid("Not numeric?")),
         Expr::ViolationCount(_) | Expr::PlanLength => Ok(ReachableValues::INTEGER),
         Expr::App(Mul, args) => {
-            let mut acc = ReachableValues::default();
+            let mut acc = ReachableValues::from_constant(RealValue::ONE);
             for &arg in args {
                 acc.combine_mul(precision_of_expression(arg, env, scalings)?);
             }
             Ok(acc)
         }
+        // identity or negation: same values (up to the sign)
+        Expr::App(Plus | Minus, args) if args.len() == 1 => precision_of_expression(args[0], env, scalings),
         Expr::App(Plus | Minus, args) => {
-            let mut acc = ReachableValues::default();
+            let mut acc = ReachableValues::EMPTY;
             for &arg in args {
                 acc.combine_additive(precision_of_expression(arg, env, scalings)?);
             }
             Ok(acc)
         }
-
         Expr::App(Div, args) => {
-            let &[numer, denom] = args.as_array().unwrap();
-
-            let mut numer = precision_of_expression(numer, env, scalings)?;
+            let &[numer, denom] = args.as_slice() else {
+                return Err(expr.invalid("Expected two arguments"));
+            };
+            let numer = precision_of_expression(numer, env, scalings)?;
             let denom = precision_of_expression(denom, env, scalings)?;
-            let inverted_denom = denom
-                .invert()
-                .ok_or_else(|| expr.invalid("could not sufficiently characterize the numerator of this expression"))?;
-            numer.combine_mul(inverted_denom);
-            Ok(numer)
+            numer.divide(&denom).ok_or_else(|| {
+                expr.invalid(
+                    "Unsupported division: the possible values of the denominator are unknown \
+                    (e.g. because it is modified by an increase or decrease effect)",
+                )
+            })
         }
         Expr::App(And | Or | Not | Implies | Eq | Leq | Geq | Lt | Gt, _)
         | Expr::Bool(_)
@@ -350,143 +395,173 @@ fn precision_of_expression(expr_id: ExprId, env: &Environment, scalings: &SvPrec
     }
 }
 
-fn apply_scaling_to_effect(eff: &mut Effect, env: &mut Environment, scalings: &SvPrecisions) -> Res<()> {
+/// Smallest factor by which the expression should be scaled for all its values to be integers.
+fn scaling_of_expression(expr_id: ExprId, env: &Environment, scalings: &SvPrecisions) -> Res<Scaling> {
+    precision_of_expression(expr_id, env, scalings)?
+        .scaling()
+        .ok_or_else(|| {
+            env.node(expr_id)
+                .invalid("The scaling required for this expression overflows.")
+        })
+}
+
+fn apply_scaling_to_effect(
+    eff: &mut Effect,
+    env: &mut Environment,
+    scalings: &SvPrecisions,
+    scaled: &mut HashSet<ExprId>,
+) -> Res<()> {
     let eff = &mut eff.effect_expression;
     let fluent = eff.state_variable.fluent;
-    if let Some(scaling_factor) = scalings.precision_of_fluent(fluent)
-        && scaling_factor != 1
-    {
+    if let Some(scaling_factor) = scalings.precision_of_fluent(fluent) {
         match &eff.operation {
             EffectOp::Assign(expr_id) | EffectOp::Increase(expr_id) | EffectOp::Decrease(expr_id) => {
-                apply_scaling(*expr_id, scaling_factor, env, scalings)?;
+                scale_root(*expr_id, scaling_factor, env, scalings, scaled)?;
             }
             EffectOp::Erase => {
                 // effect does not update the fluent's value and thus does not impose any requirement on precision
             }
         }
     }
-    eff.transition_start.delay *= scalings.time.denom_lcm as i64;
-    eff.transition_end.delay *= scalings.time.denom_lcm as i64;
+    eff.transition_start.delay *= scalings.time_scaling() as i64;
+    eff.transition_end.delay *= scalings.time_scaling() as i64;
     Ok(())
 }
 
-/// Applies the given scaling factor to the *numeric* expression.
-///
-/// The `scalings` parameter indicates the scaling already applied to each fluent.
-fn apply_scaling(expr_id: ExprId, scaling_factor: u64, env: &mut Environment, scalings: &SvPrecisions) -> Res<()> {
-    if scaling_factor == 1 {
-        return Ok(());
+/// Applies the scaling to a root numeric expression of the model, failing if it was already scaled.
+fn scale_root(
+    expr_id: ExprId,
+    scaling_factor: Scaling,
+    env: &mut Environment,
+    scalings: &SvPrecisions,
+    scaled: &mut HashSet<ExprId>,
+) -> Res<()> {
+    if !scaled.insert(expr_id) {
+        return Err(env
+            .node(expr_id)
+            .invalid("Cannot scale an expression that appears in several places of the model."));
     }
+    apply_scaling(expr_id, scaling_factor, env, scalings)
+}
+
+/// Applies the given scaling factor to the *numeric* expression:
+/// the expression is replaced by an equivalent of `scaling_factor * expr` where all sub-expressions are integers.
+///
+/// The `scaling_factor` must be a multiple of the scaling of the expression (as given by [`scaling_of_expression`]).
+/// The `scalings` parameter indicates the scaling already applied to each fluent.
+///
+/// Note that the rewriting is necessary even if the `scaling_factor` is `1`, as some sub-expressions may
+/// have to be scaled (e.g. `2 * x` where `x` takes values in `{0.5, 1}`).
+fn apply_scaling(expr_id: ExprId, scaling_factor: Scaling, env: &mut Environment, scalings: &SvPrecisions) -> Res<()> {
     use Fun::*;
-    let expr = env.node(expr_id);
-    // depending on the type of the expression,
-    // 1) recursively apply scaling to the subexpressions
-    // 2) return a new expression the should be substituted to `expr_id` (or None if we can keep the previous one.)
-    let replacement: Option<Expr> = match expr.expr() {
-        Expr::Real(ratio) => Some(Expr::Real(*ratio * scaling_factor as i64)),
-        Expr::StateVariable(fluent_id, _) => {
-            let fluent_factor = scalings
-                .precision_of_fluent(*fluent_id)
-                .ok_or(expr.invalid("Not numeric?"))?;
-            assert!(scaling_factor.is_multiple_of(fluent_factor));
-            // `expr` should be scaled by `scaling_factor`. Since it is already multiplied by
-            // `fluent_factor`, lets compute but how much we still have to multiply it.
-            let remaining_scaling_factor = scaling_factor / fluent_factor;
-            if remaining_scaling_factor != 1 {
-                // we still have to scale the expression,
-                // create a new one that multplies the original one by the remaining scaling factor
-
-                // duplicate the node (we will place something else at its ID)
-                let new_node = expr.expr().clone();
-                let span = expr.span().cloned();
-                let dup = env.intern(new_node, span)?;
-
-                // constant node with factor to apply
-                let factor_node = env.intern(
-                    Expr::Real(RealValue::from_integer(remaining_scaling_factor as i64)),
-                    None,
-                )?;
-
-                // replace the current node by this one that multiplies it by the remaining scaling factor
-                Some(Expr::App(Mul, smallvec![factor_node, dup]))
-            } else {
-                debug_assert_eq!(fluent_factor, scaling_factor);
-                // the scaling entirely comes from the fluent, nothing to do
-                None
-            }
+    let error = |env: &Environment, msg: String| -> Res<()> { Err(env.node(expr_id).invalid(msg)) };
+    // error to raise when the required scaling of a sub-expression is incompatible with the requested one
+    let incompatible = |env: &Environment, required: Scaling| {
+        error(
+            env,
+            format!("Internal error: cannot scale expression by {scaling_factor} (requires a multiple of {required})"),
+        )
+    };
+    let overflow = |env: &Environment| env.node(expr_id).invalid("Scaling overflow");
+    match env.node(expr_id).expr().clone() {
+        Expr::Real(ratio) => {
+            let scaled = i64::try_from(scaling_factor)
+                .ok()
+                .and_then(|s| ratio.checked_mul(RealValue::from_integer(s)));
+            let Some(scaled) = scaled.filter(|r| r.is_integer()) else {
+                return incompatible(env, ratio.denom().unsigned_abs());
+            };
+            env.replace(expr_id, Expr::Real(scaled), None)
         }
-        Expr::ViolationCount(_) => todo!(),
-        Expr::PlanLength => todo!(),
+        Expr::StateVariable(fluent_id, _) => {
+            let Some(fluent_factor) = scalings.precision_of_fluent(fluent_id) else {
+                return error(env, "Not numeric?".to_string());
+            };
+            if !scaling_factor.is_multiple_of(fluent_factor) {
+                return incompatible(env, fluent_factor);
+            }
+            // `expr` should be scaled by `scaling_factor`. Since it is already multiplied by
+            // `fluent_factor`, we only have to multiply it by the remaining factor.
+            multiply_in_place(expr_id, scaling_factor / fluent_factor, 1, env)
+        }
+        Expr::ViolationCount(_) | Expr::PlanLength => multiply_in_place(expr_id, scaling_factor, 1, env),
+        Expr::Instant(_) | Expr::Duration | Expr::Makespan => {
+            let time_scaling = scalings.time_scaling();
+            if !scaling_factor.is_multiple_of(time_scaling) {
+                return incompatible(env, time_scaling);
+            }
+            multiply_in_place(expr_id, scaling_factor / time_scaling, 1, env)
+        }
         Expr::App(Mul, args) => {
-            // for scaling a multiplication, we need to determine wy how much which should
-            // scale each of its arguments
-            let args = args.clone();
-            let span = expr.span().cloned();
-            let mut remaining_scaling_to_apply = scaling_factor;
-            // multiply each element by its required precision
+            // scale each argument by its own required scaling, the product being scaled by the product of those.
+            // The remaining (possibly fractional) factor is applied to the product.
+            let mut product_scaling: Scaling = 1;
             for &arg in &args {
-                let prec = precision_of_expression(arg, env, scalings)?.denom_lcm;
-                assert!(remaining_scaling_to_apply.is_multiple_of(prec));
-                remaining_scaling_to_apply /= prec;
-                apply_scaling(arg, prec, env, scalings)?;
+                let arg_scaling = scaling_of_expression(arg, env, scalings)?;
+                apply_scaling(arg, arg_scaling, env, scalings)?;
+                product_scaling = product_scaling.checked_mul(arg_scaling).ok_or_else(|| overflow(env))?;
             }
-            if remaining_scaling_to_apply != 1 {
-                let constant = env.intern(
-                    Expr::Real(RealValue::from_integer(remaining_scaling_to_apply as i64)),
-                    None,
-                )?;
-                let previous = env.intern(Expr::App(Mul, args), span)?;
-                Some(Expr::App(Mul, smallvec![constant, previous]))
-            } else {
-                None
-            }
+            let gcd = num_integer::gcd(scaling_factor, product_scaling);
+            multiply_in_place(expr_id, scaling_factor / gcd, product_scaling / gcd, env)
         }
         Expr::App(Plus | Minus, args) => {
             // apply scaling uniformly to all arguments
-            let args = args.clone();
             for arg in args {
                 apply_scaling(arg, scaling_factor, env, scalings)?;
             }
-            None
+            Ok(())
         }
         Expr::App(Div, args) => {
-            let &[numer, _denom] = args.as_array().unwrap();
-            // send everything to the numerator
-            apply_scaling(numer, scaling_factor, env, scalings)?;
-            None
+            // We need `s * (n / d)` where `n` requires a scaling `s_n` and `d` a scaling `s_d`.
+            // We rewrite it as `(a * n) / (b * d)` where `a / b = s` and both `a` and `b` are compatible with the scalings
+            // of `n` and `d` respectively:
+            //   b = s_d * k   and   a = s * s_d * k   where k is the smallest integer such that `s_n | a`
+            let &[numer, denom] = args.as_slice() else {
+                return error(env, "Expected two arguments".to_string());
+            };
+            let s_n = scaling_of_expression(numer, env, scalings)?;
+            let s_d = scaling_of_expression(denom, env, scalings)?;
+            let s_s_d = scaling_factor.checked_mul(s_d).ok_or_else(|| overflow(env))?;
+            let k = s_n / num_integer::gcd(s_n, s_s_d);
+            let a = s_s_d.checked_mul(k).ok_or_else(|| overflow(env))?;
+            let b = s_d.checked_mul(k).ok_or_else(|| overflow(env))?;
+            apply_scaling(numer, a, env, scalings)?;
+            apply_scaling(denom, b, env, scalings)
         }
         Expr::App(And | Or | Not | Implies | Eq | Leq | Geq | Lt | Gt, _)
         | Expr::Bool(_)
         | Expr::Object(_)
         | Expr::Param(_)
         | Expr::Exists(_, _)
-        | Expr::Forall(_, _) => {
-            return Err(expr.invalid("Non numeric expression when applying scaling"));
-        }
-        Expr::Instant(_) | Expr::Duration | Expr::Makespan => {
-            let time_scaling = scalings.time.denom_lcm;
-            assert!(scaling_factor.is_multiple_of(time_scaling));
-            let remaining_scaling = scaling_factor / time_scaling;
-            if remaining_scaling == 1 {
-                None
-            } else {
-                // duplicate the node (we will place something else at its ID)
-                let new_node = expr.expr().clone();
-                let span = expr.span().cloned();
-                let dup = env.intern(new_node, span)?;
-
-                // constant node with factor to apply
-                let factor_node = env.intern(Expr::Real(RealValue::from_integer(remaining_scaling as i64)), None)?;
-
-                // replace the current node by this one that multiplies it by the remaining scaling factor
-                Some(Expr::App(Mul, smallvec![factor_node, dup]))
-            }
-        }
-    };
-    if let Some(replacement) = replacement {
-        env.replace(expr_id, replacement, None)?;
+        | Expr::Forall(_, _) => error(env, "Non numeric expression when applying scaling".to_string()),
     }
-    Ok(())
+}
+
+/// Replaces the expression `e` (in place) by `(numer * e) / denom`.
+/// The caller must ensure that the result is always an integer if the division is not trivial.
+fn multiply_in_place(expr_id: ExprId, numer: Scaling, denom: Scaling, env: &mut Environment) -> Res<()> {
+    if numer == denom {
+        return Ok(());
+    }
+    let cst = |env: &mut Environment, value: Scaling| -> Res<ExprId> {
+        let value = i64::try_from(value).map_err(|_| env.node(expr_id).invalid("Scaling overflow"))?;
+        env.intern(Expr::Real(RealValue::from_integer(value)), None)
+    };
+    // duplicate the node (we will place something else at its ID)
+    let node = env.node(expr_id);
+    let span = node.span().cloned();
+    let dup = env.intern(node.expr().clone(), span)?;
+    let scaled = if numer == 1 {
+        dup
+    } else {
+        let factor = cst(env, numer)?;
+        if denom == 1 {
+            return env.replace(expr_id, Expr::App(Fun::Mul, smallvec![factor, dup]), None);
+        }
+        env.intern(Expr::App(Fun::Mul, smallvec![factor, dup]), None)?
+    };
+    let denom = cst(env, denom)?;
+    env.replace(expr_id, Expr::App(Fun::Div, smallvec![scaled, denom]), None)
 }
 
 /// Normalizes a boolean expression by recursively applying scaling to all numeric sub-expressions
@@ -510,7 +585,9 @@ fn normalize(expr_id: ExprId, env: &mut Environment, scalings: &SvPrecisions) ->
                 combined_precision.combine_additive(precision_rhs);
 
                 // apply scaling to both term
-                let required_scaling = combined_precision.denom_lcm;
+                let required_scaling = combined_precision
+                    .scaling()
+                    .ok_or_else(|| expr.invalid("The scaling required for this expression overflows."))?;
                 for arg in [lhs, rhs] {
                     apply_scaling(arg, required_scaling, env, scalings)?;
                 }
@@ -536,4 +613,318 @@ fn normalize(expr_id: ExprId, env: &mut Environment, scalings: &SvPrecisions) ->
         Expr::ViolationCount(_) | Expr::PlanLength => unreachable!(),
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use itertools::Itertools;
+
+    use super::*;
+    use crate::pddl::{build_model, input::Input, parser};
+    use crate::preprocessing::analysis::children;
+
+    type Values = HashMap<FluentId, RealValue>;
+
+    fn r(n: i64, d: i64) -> RealValue {
+        RealValue::new(n, d)
+    }
+
+    fn model(functions: &str, actions: &str, init: &str) -> Model {
+        let domain = format!(
+            "(define (domain d) (:requirements :strips :numeric-fluents :conditional-effects)
+               (:functions {functions})
+               {actions})"
+        );
+        let problem = format!("(define (problem p) (:domain d) (:init {init}) (:goal (and)))");
+        let domain = parser::parse_pddl_domain(Input::from_string(domain)).unwrap();
+        let problem = parser::parse_pddl_problem(Input::from_string(problem)).unwrap();
+        build_model(&domain, &problem).unwrap()
+    }
+
+    fn fluent(model: &Model, name: &str) -> FluentId {
+        model
+            .env
+            .fluents
+            .iter_with_id()
+            .find(|(_, f)| f.name() == name)
+            .unwrap()
+            .0
+    }
+
+    /// Evaluates a numeric expression (with only 0-ary fluents). Returns `None` if undefined (division by zero).
+    fn eval(e: ExprId, env: &Environment, values: &Values) -> Option<RealValue> {
+        let args = children(e, env);
+        let arg = |i: usize| eval(args[i], env, values);
+        match env.node(e).expr() {
+            Expr::Real(x) => Some(*x),
+            Expr::StateVariable(f, _) => Some(values[f]),
+            Expr::App(Fun::Plus, _) => (0..args.len()).try_fold(RealValue::ZERO, |acc, i| acc.checked_add(arg(i)?)),
+            Expr::App(Fun::Minus, _) if args.len() == 1 => Some(-arg(0)?),
+            Expr::App(Fun::Minus, _) => Some(arg(0)? - arg(1)?),
+            Expr::App(Fun::Mul, _) => (0..args.len()).try_fold(RealValue::ONE, |acc, i| acc.checked_mul(arg(i)?)),
+            Expr::App(Fun::Div, _) => arg(0)?.checked_div(arg(1)?),
+            e => panic!("unsupported: {e:?}"),
+        }
+    }
+
+    /// Evaluates a boolean expression. Returns `None` if undefined (division by zero).
+    fn eval_bool(e: ExprId, env: &Environment, values: &Values) -> Option<bool> {
+        let args = children(e, env);
+        let num = |i: usize| eval(args[i], env, values);
+        let boolean = |i: usize| eval_bool(args[i], env, values);
+        match env.node(e).expr() {
+            Expr::Bool(b) => Some(*b),
+            Expr::App(Fun::And, _) => (0..args.len()).try_fold(true, |acc, i| Some(acc && boolean(i)?)),
+            Expr::App(Fun::Or, _) => (0..args.len()).try_fold(false, |acc, i| Some(acc || boolean(i)?)),
+            Expr::App(Fun::Not, _) => Some(!boolean(0)?),
+            Expr::App(Fun::Eq, _) => Some(num(0)? == num(1)?),
+            Expr::App(Fun::Leq, _) => Some(num(0)? <= num(1)?),
+            Expr::App(Fun::Geq, _) => Some(num(0)? >= num(1)?),
+            Expr::App(Fun::Lt, _) => Some(num(0)? < num(1)?),
+            Expr::App(Fun::Gt, _) => Some(num(0)? > num(1)?),
+            e => panic!("unsupported: {e:?}"),
+        }
+    }
+
+    /// Checks that all numeric sub-expressions evaluate to integers (when defined).
+    fn check_integer(e: ExprId, env: &Environment, values: &Values) {
+        if env.node(e).tpe().is_numeric()
+            && let Some(v) = eval(e, env, values)
+        {
+            assert!(v.is_integer(), "non-integer value {v} for {}", env.node(e));
+        }
+        for child in children(e, env) {
+            check_integer(child, env, values);
+        }
+    }
+
+    /// Applies one round of scaling to the model and checks, for all combinations of the given values of the fluents
+    /// (which must include all values they can take), that:
+    ///  - all effects values are scaled by the scaling factor of their fluent
+    ///  - all conditions have the same truth value
+    ///  - all numeric sub-expressions of the scaled model are integers
+    ///
+    /// Returns the scaled model.
+    fn check(original: &Model, possible_values: &[(&str, &[RealValue])]) -> Model {
+        let scalings = compute_required_fluent_scalings(original).unwrap();
+        let scaled = build_new_model(original.clone(), &scalings).unwrap();
+        println!("{scaled}");
+        let fluents = possible_values.iter().map(|(f, _)| fluent(original, f)).collect_vec();
+        for vals in possible_values
+            .iter()
+            .map(|(_, vs)| vs.iter())
+            .multi_cartesian_product()
+        {
+            let values: Values = fluents.iter().copied().zip(vals.into_iter().copied()).collect();
+            let scaled_values: Values = values
+                .iter()
+                .map(|(&f, &v)| (f, v * scalings.precision_of_fluent(f).unwrap() as i64))
+                .collect();
+            for (act, scaled_act) in original.actions.iter().zip_eq(scaled.actions.iter()) {
+                for (eff, scaled_eff) in act.effects.iter().zip_eq(&scaled_act.effects) {
+                    let (eff, scaled_eff) = (&eff.effect_expression, &scaled_eff.effect_expression);
+                    if let (EffectOp::Assign(e), EffectOp::Assign(se)) = (&eff.operation, &scaled_eff.operation) {
+                        assert_eq!(e, se, "scaling is expected to be in place");
+                        let factor = scalings.precision_of_fluent(eff.state_variable.fluent).unwrap();
+                        let expected = eval(*e, &original.env, &values).map(|v| v * factor as i64);
+                        assert_eq!(eval(*se, &scaled.env, &scaled_values), expected, "{values:?}");
+                        check_integer(*se, &scaled.env, &scaled_values);
+                    }
+                    if let Some(c) = eff.condition {
+                        let expected = eval_bool(c, &original.env, &values);
+                        assert_eq!(eval_bool(c, &scaled.env, &scaled_values), expected, "{values:?}");
+                        check_integer(c, &scaled.env, &scaled_values);
+                    }
+                }
+                for cond in &act.conditions {
+                    let expected = eval_bool(cond.cond, &original.env, &values);
+                    assert_eq!(
+                        eval_bool(cond.cond, &scaled.env, &scaled_values),
+                        expected,
+                        "{values:?}"
+                    );
+                    check_integer(cond.cond, &scaled.env, &scaled_values);
+                }
+            }
+        }
+        scaled
+    }
+
+    fn action(name: &str, condition: &str, effect: &str) -> String {
+        format!("(:action {name} :parameters () :precondition (and {condition}) :effect (and {effect}))")
+    }
+
+    /// Checks that the full transformation succeeds (i.e. it reaches a fixed point)
+    fn converges(model: &Model) {
+        convert_reals_to_int(model).unwrap();
+    }
+
+    #[test]
+    fn division_by_constant() {
+        let m = model(
+            "(x) (q)",
+            &[
+                action("inc", "", "(increase (x) 1)"),
+                action("div", "", "(assign (q) (/ (x) 2))"),
+            ]
+            .join(" "),
+            "(= (x) 0) (= (q) 0)",
+        );
+        // x is integer but unbounded
+        let xs = (0..6).map(|i| r(i, 1)).collect_vec();
+        let scaled = check(&m, &[("x", &xs), ("q", &[r(0, 1)])]);
+        assert_eq!(
+            compute_required_fluent_scalings(&m)
+                .unwrap()
+                .precision_of_fluent(fluent(&m, "q")),
+            Some(2)
+        );
+        // after scaling, no further scaling is necessary
+        assert!(compute_required_fluent_scalings(&scaled).unwrap().fix_point());
+        converges(&m);
+    }
+
+    #[test]
+    fn division_by_fluent() {
+        let m = model(
+            "(x) (y) (q)",
+            &[
+                action("set-y2", "", "(assign (y) 2)"),
+                action("set-y3", "", "(assign (y) 3)"),
+                // the division is processed before the assignments of y
+                action("a-div", "(>= (/ (x) (y)) 2.5)", "(assign (q) (/ (x) (y)))"),
+            ]
+            .join(" "),
+            "(= (x) 7) (= (y) 1) (= (q) 0)",
+        );
+        let scaled = check(
+            &m,
+            &[
+                ("x", &[r(7, 1)]),
+                ("y", &[r(1, 1), r(2, 1), r(3, 1)]),
+                ("q", &[r(0, 1)]),
+            ],
+        );
+        assert_eq!(
+            compute_required_fluent_scalings(&m)
+                .unwrap()
+                .precision_of_fluent(fluent(&m, "q")),
+            Some(6)
+        );
+        assert!(compute_required_fluent_scalings(&scaled).unwrap().fix_point());
+        converges(&m);
+    }
+
+    #[test]
+    fn real_valued_denominator() {
+        let m = model(
+            "(x) (y) (q)",
+            &[
+                action("set-y", "", "(assign (y) 1.5)"),
+                action("set-x", "", "(assign (x) 1)"),
+                action("div", "", "(assign (q) (/ (+ (x) 0.25) (y)))"),
+            ]
+            .join(" "),
+            "(= (x) 0.5) (= (y) 0.5) (= (q) 0)",
+        );
+        let scaled = check(
+            &m,
+            &[
+                ("x", &[r(1, 2), r(1, 1)]),
+                ("y", &[r(1, 2), r(3, 2)]),
+                ("q", &[r(0, 1)]),
+            ],
+        );
+        assert!(compute_required_fluent_scalings(&scaled).unwrap().fix_point());
+        converges(&m);
+    }
+
+    #[test]
+    fn nested_divisions() {
+        let m = model(
+            "(x) (y) (q)",
+            &[
+                action("set-y", "", "(assign (y) 4)"),
+                action("set-x", "", "(assign (x) 3)"),
+                action("div", "", "(assign (q) (/ (x) (/ (y) 3)))"),
+            ]
+            .join(" "),
+            "(= (x) 1) (= (y) 2) (= (q) 0)",
+        );
+        let scaled = check(
+            &m,
+            &[
+                ("x", &[r(1, 1), r(3, 1)]),
+                ("y", &[r(2, 1), r(4, 1)]),
+                ("q", &[r(0, 1)]),
+            ],
+        );
+        assert!(compute_required_fluent_scalings(&scaled).unwrap().fix_point());
+        converges(&m);
+    }
+
+    #[test]
+    fn product_with_scaled_fluent() {
+        // `2 * y` is always integer even though `y` is not
+        let m = model(
+            "(y) (q)",
+            &[
+                action("set-y", "", "(assign (y) 1)"),
+                action("mul", "", "(assign (q) (* 2 (y)))"),
+            ]
+            .join(" "),
+            "(= (y) 0.5) (= (q) 0)",
+        );
+        let scaled = check(&m, &[("y", &[r(1, 2), r(1, 1)]), ("q", &[r(0, 1)])]);
+        let scalings = compute_required_fluent_scalings(&m).unwrap();
+        assert_eq!(scalings.precision_of_fluent(fluent(&m, "y")), Some(2));
+        assert_eq!(scalings.precision_of_fluent(fluent(&m, "q")), Some(1));
+        assert!(compute_required_fluent_scalings(&scaled).unwrap().fix_point());
+    }
+
+    #[test]
+    fn shared_effect_condition() {
+        // the condition of the conditional effect is shared by the two resulting effects and must only be normalized once
+        let m = model(
+            "(y) (a) (b)",
+            &[
+                action("set-y", "", "(assign (y) 1)"),
+                action("cond", "", "(when (>= (y) 0.75) (and (assign (a) 1) (assign (b) 2)))"),
+            ]
+            .join(" "),
+            "(= (y) 0.5) (= (a) 0) (= (b) 0)",
+        );
+        check(&m, &[("y", &[r(1, 2), r(1, 1)]), ("a", &[r(0, 1)]), ("b", &[r(0, 1)])]);
+    }
+
+    #[test]
+    fn unsupported_divisions() {
+        // the values of the denominator are unknown
+        let m = model(
+            "(y) (q)",
+            &[
+                action("inc", "", "(increase (y) 1)"),
+                action("div", "", "(assign (q) (/ 7 (y)))"),
+            ]
+            .join(" "),
+            "(= (y) 1) (= (q) 0)",
+        );
+        assert!(convert_reals_to_int(&m).is_err());
+        // the values of the fluent are infinitely precise
+        let m = model("(x)", &action("half", "", "(assign (x) (/ (x) 2))"), "(= (x) 1)");
+        assert!(convert_reals_to_int(&m).is_err());
+    }
+
+    #[test]
+    fn division_by_zero() {
+        // the only value of the denominator is zero
+        let m = model(
+            "(y) (q)",
+            &action("div", "", "(assign (q) (/ 7 (y)))"),
+            "(= (y) 0) (= (q) 0)",
+        );
+        converges(&m);
+    }
 }
