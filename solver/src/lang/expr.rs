@@ -8,6 +8,7 @@ use itertools::Itertools;
 
 use crate::core::views::Dom;
 use crate::lang::constraints::{AllDifferent, Alternative, EqMax, HasValueIn, InTable, Interval, NoOverlap, Table};
+use crate::lang::div::EqDiv;
 use crate::lang::linear::{LinEq, LinLeq, LinNeq};
 use crate::lang::mul::EqMul;
 use crate::lang::*;
@@ -77,6 +78,14 @@ pub fn alternative<T: Into<VarCst>, TAlt: Into<VarCst>>(
 /// Creates a new expression that is true iff `lhs = factor1 * factor2`
 pub fn eq_mul(lhs: impl Into<Var>, factor1: impl Into<Var>, factor2: impl Into<Var>) -> EqMul {
     EqMul::new(lhs.into(), factor1.into(), factor2.into())
+}
+
+/// Creates a new expression that is true iff `lhs = dividend / divisor`.
+///
+/// The division is the truncated integer division (rounding towards zero, as the `/` operator in Rust)
+/// and the expression is false if `divisor = 0`.
+pub fn eq_div(lhs: impl Into<Var>, dividend: impl Into<Var>, divisor: impl Into<Var>) -> EqDiv {
+    EqDiv::new(lhs.into(), dividend.into(), divisor.into())
 }
 
 /// Requires that the value of the LHS is equal to maximum value of the RHS elements.

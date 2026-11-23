@@ -66,6 +66,7 @@ mod bool_expr;
 mod boolean;
 pub mod constraints;
 mod core_expr;
+pub mod div;
 pub mod exclusive_choice;
 pub mod expr;
 mod int;
