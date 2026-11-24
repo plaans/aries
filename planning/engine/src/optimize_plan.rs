@@ -195,6 +195,9 @@ pub fn encode_plan_optimization_problem(
     options: &Options,
     support_explanation: bool,
 ) -> Res<(ExplainableSolver<RelaxableConstraint>, Encoding, Sched)> {
+    // the solver only supports integers
+    planx::preprocessing::check_integer_model(model)?;
+
     let mut encoding = Encoding::new();
 
     // build encoding of all objects: associates each object to a int value and each type to a range of values

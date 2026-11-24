@@ -735,7 +735,7 @@ pub fn reify_expression_impl(
             };
             Ok(expr)
         }
-        planx::Expr::App(Fun::Div, args) if args.len() == 2 => {
+        planx::Expr::App(Fun::ExactDiv, args) if args.len() == 2 => {
             // numer / denom
             let numer = reify_expression(args[0], time, model, sched, binding, encoding)?;
             let denom = reify_expression(args[1], time, model, sched, binding, encoding)?;
@@ -748,11 +748,10 @@ pub fn reify_expression_impl(
                 Ok(expr)
             } else {
                 // General case: the result is placed in a new integer variable `quotient`.
-                // The division has a real semantics, but we assume that all values are integers
-                // (which is the responsibility of the `intify` preprocessing), including the result of the division.
-                // Hence the division must be exact: `numer = quotient * denom`.
+                // The division has a real semantics, but it is known to be exact (which is guaranteed by the
+                // `intify` preprocessing that introduces it): `numer = quotient * denom`.
                 // Enforcing it explicitly guarantees that we never accept a non-integer result (which would deviate
-                // from the real semantics) if the assumption was violated.
+                // from the real semantics) if this guarantee was violated.
                 // We additionally post the integer division constraint (`quotient = numer / denom`), which is
                 // redundant with the exactness constraint except for imposing `denom != 0`, but propagates better.
                 let numer = reify_to_var(numer, sched, binding);

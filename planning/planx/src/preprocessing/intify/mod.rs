@@ -133,13 +133,48 @@ pub fn convert_reals_to_int(model: &Model) -> Res<Model> {
         model = build_new_model(model, &scalings)?;
     }
 
-    // todo: we could update the type of all fluents to integer but are missing the API to do so
+    // all numeric values are now integers: reflect it in the types of the model
+    for (_, fluent) in model.env.fluents.iter_mut() {
+        if fluent.return_type == Type::REAL {
+            fluent.return_type = Type::INT;
+        }
+    }
+    model.env.set_discrete_time();
+    let roots = expression_roots(&model).into_iter().map(|(e, _)| e).collect_vec();
+    model.env.retype(roots)?;
+    check_integer_model(&model).map_err(|err| err.title("Internal error: the converted model is not integer"))?;
 
-    let int_model = model;
+    Ok(model)
+}
 
-    // println!("{}", int_model);
-
-    Ok(int_model)
+/// Checks that all numeric values of the model are integers, as witnessed by the types of its fluents and expressions.
+/// This is typically the case after applying [`convert_reals_to_int`].
+pub fn check_integer_model(model: &Model) -> Res<()> {
+    let hint = "Only integer values are supported (consider applying the `intify` transformation).";
+    for fluent in model.env.fluents.iter() {
+        if fluent.return_type == Type::REAL {
+            return Err(fluent
+                .name()
+                .invalid(format!("This fluent may take non-integer values. {hint}")));
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut stack = expression_roots(model).into_iter().map(|(e, _)| e).collect_vec();
+    while let Some(e) = stack.pop() {
+        if visited.insert(e) {
+            let node = model.env.node(e);
+            if node.tpe() == &Type::REAL {
+                return Err(node.invalid(format!("This expression may take non-integer values. {hint}")));
+            }
+            stack.extend(children(e, &model.env));
+        }
+    }
+    for delay in time_delays(model) {
+        if !delay.is_integer() {
+            return Message::error(format!("Non-integer delay ({delay}). {hint}")).failed();
+        }
+    }
+    Ok(())
 }
 
 /// Precision required to represent all timestamps of the model, as computed by the first round of
@@ -206,6 +241,24 @@ fn compute_required_fluent_scalings(model: &Model) -> Res<SvPrecisions> {
 
 fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Model> {
     let time_scaling = scaling_factors.time_scaling();
+
+    // the bounds of integer fluents must be scaled with their values
+    for (fid, fluent) in model.env.fluents.iter_mut() {
+        if let (Type::Int(bounds), Some(scaling)) = (&mut fluent.return_type, scaling_factors.precision_of_fluent(fid))
+        {
+            let scale = |bound: &mut Option<IntValue>| -> Res<()> {
+                if let Some(b) = bound {
+                    *b = i64::try_from(scaling)
+                        .ok()
+                        .and_then(|s| b.checked_mul(s))
+                        .ok_or_else(|| fluent.name.invalid("Overflow when scaling the bounds of this fluent"))?;
+                }
+                Ok(())
+            };
+            scale(&mut bounds.0)?;
+            scale(&mut bounds.1)?;
+        }
+    }
     // Numeric expressions that have been scaled. A numeric expression may not be scaled twice as the scaling is done in place.
     let mut scaled = HashSet::new();
 
@@ -424,7 +477,7 @@ fn precision_of_expression(expr_id: ExprId, env: &Environment, scalings: &SvPrec
             }
             Ok(acc)
         }
-        Expr::App(Div, args) => {
+        Expr::App(Div | ExactDiv, args) => {
             let &[numer, denom] = args.as_slice() else {
                 return Err(expr.invalid("Expected two arguments"));
             };
@@ -569,7 +622,7 @@ fn apply_scaling(expr_id: ExprId, scaling_factor: Scaling, env: &mut Environment
             }
             Ok(())
         }
-        Expr::App(Div, args) => {
+        Expr::App(Div | ExactDiv, args) => {
             // We need `s * (n / d)` where `n` requires a scaling `s_n` and `d` a scaling `s_d`.
             // We rewrite it as `(a * n) / (b * d)` where `a / b = s` and both `a` and `b` are compatible with the scalings
             // of `n` and `d` respectively:
@@ -584,7 +637,10 @@ fn apply_scaling(expr_id: ExprId, scaling_factor: Scaling, env: &mut Environment
             let a = s_s_d.checked_mul(k).ok_or_else(|| overflow(env))?;
             let b = s_d.checked_mul(k).ok_or_else(|| overflow(env))?;
             apply_scaling(numer, a, env, scalings)?;
-            apply_scaling(denom, b, env, scalings)
+            apply_scaling(denom, b, env, scalings)?;
+            // both operands are now integers and the result is guaranteed to be an integer as well
+            let span = env.node(expr_id).span().cloned();
+            env.replace(expr_id, Expr::App(ExactDiv, smallvec![numer, denom]), span)
         }
         Expr::App(And | Or | Not | Implies | Eq | Leq | Geq | Lt | Gt, _)
         | Expr::Bool(_)
@@ -619,7 +675,7 @@ fn multiply_in_place(expr_id: ExprId, numer: Scaling, denom: Scaling, env: &mut 
         env.intern(Expr::App(Fun::Mul, smallvec![factor, dup]), None)?
     };
     let denom = cst(env, denom)?;
-    env.replace(expr_id, Expr::App(Fun::Div, smallvec![scaled, denom]), None)
+    env.replace(expr_id, Expr::App(Fun::ExactDiv, smallvec![scaled, denom]), None)
 }
 
 /// Normalizes a boolean expression by recursively applying scaling to all numeric sub-expressions
@@ -667,7 +723,7 @@ fn normalize(expr_id: ExprId, env: &mut Environment, scalings: &SvPrecisions) ->
         // numeric pattern on which this function should never be called
         Expr::Real(_) => unreachable!(),
         Expr::Instant(_) | Expr::Duration | Expr::Makespan => unreachable!(),
-        Expr::App(Plus | Minus | Mul | Div, _) => unreachable!(),
+        Expr::App(Plus | Minus | Mul | Div | ExactDiv, _) => unreachable!(),
         Expr::ViolationCount(_) | Expr::PlanLength => unreachable!(),
     };
     Ok(())
@@ -722,7 +778,7 @@ mod tests {
             Expr::App(Fun::Minus, _) if args.len() == 1 => Some(-arg(0)?),
             Expr::App(Fun::Minus, _) => Some(arg(0)? - arg(1)?),
             Expr::App(Fun::Mul, _) => (0..args.len()).try_fold(RealValue::ONE, |acc, i| acc.checked_mul(arg(i)?)),
-            Expr::App(Fun::Div, _) => arg(0)?.checked_div(arg(1)?),
+            Expr::App(Fun::Div | Fun::ExactDiv, _) => arg(0)?.checked_div(arg(1)?),
             e => panic!("unsupported: {e:?}"),
         }
     }
@@ -994,6 +1050,41 @@ mod tests {
         let Duration::Fixed(dur) = act.duration else { panic!() };
         assert!(matches!(m.env.node(dur).expr(), Expr::Real(d) if *d == r(6, 1)));
         assert_eq!(act.conditions[0].interval.start.delay, r(1, 1));
+    }
+
+    #[test]
+    fn integer_types() {
+        let mut m = model(
+            "(x) (y) (q)",
+            &[
+                action("set-x", "", "(assign (x) 0.25)"),
+                action("set-y", "", "(assign (y) 1.5)"),
+                action("div", "(>= (/ (x) (y)) 0.5)", "(assign (q) (/ (x) (y)))"),
+            ]
+            .join(" "),
+            "(= (x) 1) (= (y) 0.5) (= (q) 0)",
+        );
+        // pretend that `x` is declared as a bounded integer (which is inconsistent with its assignment to `0.25`)
+        let x = fluent(&m, "x");
+        let x_type = &mut m.env.fluents.iter_mut().find(|(f, _)| *f == x).unwrap().1.return_type;
+        *x_type = Type::Int(IntInterval(Some(-1), Some(4)));
+        assert!(check_integer_model(&m).is_err());
+
+        let converted = convert_reals_to_int(&m).unwrap();
+        check_integer_model(&converted).unwrap();
+        for (_, f) in converted.env.fluents.iter_with_id() {
+            assert!(f.return_type.is_subtype_of(&Type::INT), "{f}");
+        }
+        // the bounds of `x` are scaled with it
+        let x_scaling = compute_required_fluent_scalings(&m)
+            .unwrap()
+            .precision_of_fluent(x)
+            .unwrap();
+        assert_eq!(x_scaling, 4);
+        assert_eq!(
+            converted.env.fluents.get(x).return_type,
+            Type::Int(IntInterval(Some(-4), Some(16)))
+        );
     }
 
     #[test]

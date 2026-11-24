@@ -153,7 +153,9 @@ impl<'a> NumericBounds<'a> {
             Expr::App(Fun::Mul, args) => (args.iter())
                 .map(|&a| self.bounds(a))
                 .fold(Bounds::singleton(RealValue::from_integer(1)), Bounds::mul),
-            Expr::App(Fun::Div, args) if args.len() == 2 => self.bounds(args[0]).div(self.bounds(args[1])),
+            Expr::App(Fun::Div | Fun::ExactDiv, args) if args.len() == 2 => {
+                self.bounds(args[0]).div(self.bounds(args[1]))
+            }
             _ => Bounds::UNKNOWN,
         }
     }
