@@ -22,7 +22,10 @@ use smallvec::smallvec;
 
 use crate::{
     precision::NumericPrecision,
-    preprocessing::{Transformation, analysis::expression_roots},
+    preprocessing::{
+        Transformation,
+        analysis::{children, expression_roots},
+    },
     *,
 };
 
@@ -156,6 +159,9 @@ fn compute_required_fluent_scalings(model: &Model) -> Res<SvPrecisions> {
     // initialize scaling to default value
     let mut scalings: SvPrecisions = Default::default();
     scalings.time.union(model.required_temporal_precision);
+    for delay in time_delays(model) {
+        scalings.add_possible_duration(delay);
+    }
     for (fid, f) in model.env.fluents.iter_with_id() {
         match f.return_type {
             Type::Real | Type::Int(_) => {
@@ -209,6 +215,12 @@ fn build_new_model(mut model: Model, scaling_factors: &SvPrecisions) -> Res<Mode
     for act in model.actions.iter_mut() {
         for eff in &mut act.effects {
             apply_scaling_to_effect(eff, &mut model.env, scaling_factors, &mut scaled)?;
+        }
+        for cond in act.conditions.iter_mut() {
+            scale_interval(&mut cond.interval, scaling_factors);
+        }
+        for pref in act.preferences.iter_mut() {
+            scale_interval(&mut pref.goal.interval, scaling_factors);
         }
 
         let durs: &[ExprId] = match act.duration {
@@ -342,10 +354,50 @@ fn update_precision_required_by_effect(eff: &Effect, model: &Model, scalings: &m
             }
         }
     }
-    scalings.add_possible_duration(eff.transition_start.delay);
-    scalings.add_possible_duration(eff.transition_end.delay);
-
     Ok(())
+}
+
+/// All delays appearing in the timestamps of the model (conditions, effects, goals, expressions, ...).
+/// They must all be integers once time is scaled.
+fn time_delays(model: &Model) -> Vec<RealValue> {
+    let mut delays = Vec::new();
+    let interval = |itv: &TimeInterval| [itv.start.delay, itv.end.delay];
+    for eff in model
+        .init
+        .iter()
+        .chain(model.actions.iter().flat_map(|a| a.effects.iter()))
+    {
+        let eff = &eff.effect_expression;
+        delays.extend([eff.transition_start.delay, eff.transition_end.delay]);
+    }
+    for act in model.actions.iter() {
+        for cond in act.conditions.iter().chain(act.preferences.iter().map(|p| &p.goal)) {
+            delays.extend(interval(&cond.interval));
+        }
+    }
+    let goals = (model.goals.iter().map(|g| &g.goal_expression))
+        .chain(model.preferences.iter().map(|p| &p.goal.goal_expression));
+    for goal in goals {
+        match goal {
+            SimpleGoal::HoldsDuring(itv, _)
+            | SimpleGoal::SometimeDuring(itv, _)
+            | SimpleGoal::AtMostOnceDuring(itv, _) => delays.extend(interval(itv)),
+            SimpleGoal::AlwaysWithin { delay, .. } => delays.push(*delay),
+            SimpleGoal::SometimeBefore { .. } | SimpleGoal::SometimeAfter { .. } => {}
+        }
+    }
+    // timestamps appearing in expressions (e.g. in the constraints of task networks)
+    let mut visited = HashSet::new();
+    let mut stack = expression_roots(model).into_iter().map(|(e, _)| e).collect_vec();
+    while let Some(e) = stack.pop() {
+        if visited.insert(e) {
+            if let Expr::Instant(t) = model.env.node(e).expr() {
+                delays.push(t.delay);
+            }
+            stack.extend(children(e, &model.env));
+        }
+    }
+    delays
 }
 
 /// Given an arbitrary numeric expression, characterizes the values it may take.
@@ -489,6 +541,12 @@ fn apply_scaling(expr_id: ExprId, scaling_factor: Scaling, env: &mut Environment
             let time_scaling = scalings.time_scaling();
             if !scaling_factor.is_multiple_of(time_scaling) {
                 return incompatible(env, time_scaling);
+            }
+            if let Expr::Instant(mut t) = env.node(expr_id).expr().clone() {
+                // the delay is expressed in the original time unit
+                scale_time(&mut t, scalings);
+                let span = env.node(expr_id).span().cloned();
+                env.replace(expr_id, Expr::Instant(t), span)?;
             }
             multiply_in_place(expr_id, scaling_factor / time_scaling, 1, env)
         }
@@ -915,6 +973,27 @@ mod tests {
         // the values of the fluent are infinitely precise
         let m = model("(x)", &action("half", "", "(assign (x) (/ (x) 2))"), "(= (x) 1)");
         assert!(convert_reals_to_int(&m).is_err());
+    }
+
+    #[test]
+    fn timestamps_are_scaled() {
+        let domain = "(define (domain d) (:requirements :strips :durative-actions)
+            (:predicates (p))
+            (:durative-action a :parameters () :duration (= ?duration 1.5)
+               :condition (at start (p)) :effect (at end (p))))";
+        let problem = "(define (problem p) (:domain d) (:init (p)) (:goal (p)))";
+        let domain = parser::parse_pddl_domain(Input::from_string(domain)).unwrap();
+        let problem = parser::parse_pddl_problem(Input::from_string(problem)).unwrap();
+        let mut m = build_model(&domain, &problem).unwrap();
+        // condition that starts a quarter of time unit after the start of the action
+        let act = m.actions.iter_mut().next().unwrap();
+        act.conditions[0].interval.start.delay = r(1, 4);
+        let m = convert_reals_to_int(&m).unwrap();
+        let act = m.actions.iter().next().unwrap();
+        // time is scaled by 4 to accommodate both the duration and the delay
+        let Duration::Fixed(dur) = act.duration else { panic!() };
+        assert!(matches!(m.env.node(dur).expr(), Expr::Real(d) if *d == r(6, 1)));
+        assert_eq!(act.conditions[0].interval.start.delay, r(1, 1));
     }
 
     #[test]
