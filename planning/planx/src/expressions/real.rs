@@ -57,6 +57,33 @@ impl RealValue {
     pub fn to_f64(self) -> Option<f64> {
         self.0.to_f64()
     }
+
+    /// Returns true if the value can be written exactly as a decimal number,
+    /// i.e., if the prime factors of its denominator are only 2 and 5.
+    pub fn is_decimal(&self) -> bool {
+        let mut denom = self.denom();
+        while denom % 2 == 0 {
+            denom /= 2;
+        }
+        while denom % 5 == 0 {
+            denom /= 5;
+        }
+        denom == 1
+    }
+
+    /// Returns the closest value with at most `decimals` digits after the decimal point
+    /// (ties are rounded up, so the rounding is monotone: `a <= b` implies `round(a) <= round(b)`).
+    ///
+    /// Returns `None` if the result is not representable (overflow).
+    pub fn round_to_decimals(self, decimals: u32) -> Option<RealValue> {
+        let scale = 10i128.checked_pow(decimals)?;
+        let numer = (self.numer() as i128).checked_mul(scale)?;
+        let denom = self.denom() as i128; // always strictly positive
+        let floor = numer.div_euclid(denom);
+        let rem = numer.rem_euclid(denom);
+        let rounded = if 2 * rem >= denom { floor + 1 } else { floor };
+        Some(RealValue::new(i64::try_from(rounded).ok()?, i64::try_from(scale).ok()?))
+    }
 }
 impl Display for RealValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,5 +288,55 @@ mod test {
         assert_eq!(s(100001, 1000), "100.001");
         assert_eq!(s(232, 10), "23.2");
         assert_eq!(s(-1, 10), "-0.1");
+    }
+
+    #[test]
+    fn decimals() {
+        let r = RealValue::new;
+        assert!(r(3, 1).is_decimal());
+        assert!(r(1, 500).is_decimal());
+        assert!(r(-3, 40).is_decimal());
+        assert!(!r(1, 3).is_decimal());
+        assert!(!r(1615, 36).is_decimal());
+        assert!(!r(-11, 9).is_decimal());
+    }
+
+    #[test]
+    fn rounding_to_decimals() {
+        let r = RealValue::new;
+        let round = |numer, denom, decimals| r(numer, denom).round_to_decimals(decimals).unwrap();
+        assert_eq!(round(1, 3, 3), r(333, 1000));
+        assert_eq!(round(2, 3, 3), r(667, 1000));
+        assert_eq!(round(1615, 36, 9), r(44_861_111_111, 1_000_000_000));
+        assert_eq!(round(-1, 3, 3), r(-333, 1000));
+        assert_eq!(round(-2, 3, 3), r(-667, 1000));
+        // ties are rounded up
+        assert_eq!(round(1, 2, 0), r(1, 1));
+        assert_eq!(round(-1, 2, 0), r(0, 1));
+        // decimal values with few enough digits are unchanged
+        assert_eq!(round(1, 500, 9), r(1, 500));
+        assert_eq!(round(7, 1, 0), r(7, 1));
+        assert_eq!(round(0, 1, 5), r(0, 1));
+        // the result is printed exactly
+        assert_eq!(round(1615, 36, 9).to_string(), "44.861111111");
+        // overflow
+        assert!(r(i64::MAX, 3).round_to_decimals(9).is_none());
+        assert!(r(1, 3).round_to_decimals(19).is_none());
+    }
+
+    #[test]
+    fn rounding_is_monotone() {
+        let values: Vec<RealValue> = (-60..=60)
+            .flat_map(|n| [3, 7, 9, 12, 36, 72].map(|d| RealValue::new(n, d)))
+            .collect();
+        for decimals in 0..4 {
+            for &a in &values {
+                for &b in &values {
+                    if a <= b {
+                        assert!(a.round_to_decimals(decimals).unwrap() <= b.round_to_decimals(decimals).unwrap());
+                    }
+                }
+            }
+        }
     }
 }
