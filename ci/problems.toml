@@ -187,6 +187,11 @@ path = "planning/ext/pddl/ipc-2002/domains/depots-time-simple-automatic/instance
 max_depth = 3
 
 [[problems]]
+name = "ipc-2002-depots-time-automatic"
+path = "planning/ext/pddl/ipc-2002/domains/depots-time-automatic/instances/instance-1.pddl"
+max_depth = 2
+
+[[problems]]
 name = "ipc-2002-driverlog-time-automatic"
 path = "planning/ext/pddl/ipc-2002/domains/driverlog-time-automatic/instances/instance-1.pddl"
 max_depth = 6
