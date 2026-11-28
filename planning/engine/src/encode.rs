@@ -685,6 +685,12 @@ pub fn reify_expression_impl(
             }
             Ok(sum)
         }
+        planx::Expr::App(Fun::Minus, args) if args.len() == 1 => {
+            // unary minus: negation of the argument
+            let mut sum = IntExp::zero();
+            sum -= reify_expression(args[0], time, model, sched, binding, encoding)?;
+            Ok(sum)
+        }
         planx::Expr::App(Fun::Minus, args) if args.len() == 2 => {
             let mut sum = IntExp::zero();
             sum += reify_expression(args[0], time, model, sched, binding, encoding)?;

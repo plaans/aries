@@ -163,7 +163,11 @@ fn build_objective(
             flatten_expression(lin_obj, sched, bindings)
         }
         planx::Metric::Maximize(_) => {
-            return Message::error("unsupported maximization metric").failed();
+            return Message::error(
+                "unsupported maximization metric: it should have been turned into a minimization one by the \
+                 `OnlyMinimizeMetrics` transformation (`planx::preprocessing::only_minimize_metrics`)",
+            )
+            .failed();
         }
     })
 }
