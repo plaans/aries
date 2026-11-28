@@ -19,7 +19,7 @@ use planx::{
 
 use crate::{
     export::ReportMetadata,
-    generate::{PlanGenerationResult, SolveFiniteArgs},
+    generate::SolveFiniteArgs,
     optimize_plan::Objective,
     preprocessing::{DEFAULT_MODEL_TRANSFORMATIONS, preprocess, preprocess_model},
 };
@@ -371,32 +371,17 @@ fn solve_problem(command: &SolveProblem) -> Res<()> {
     let model = build_model(&command.pb, &command.options.objectives)?;
     println!("{model}");
 
-    let mut result = PlanGenerationResult::trivial_unsat();
-
-    let min_depth = command.options.min_depth.unwrap_or(0);
-    let max_depth = command.options.max_depth.unwrap_or(u32::MAX);
-    for depth in min_depth..=max_depth {
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            result.merge_split_solve(PlanGenerationResult::trivial_timeout());
-            println!("Deadline passed...");
-            break;
-        }
-        println!("\n ------- Depth: {depth} -------\n");
-        let subproblem_result = generate::solve_finite_planning_problem(
-            &model,
-            &SolveFiniteArgs {
-                optimize: false,
-                max_instances: depth,
-                plan_file: command.options.plan_file.clone(),
-                deadline,
-                approximate_plan: command.options.approximate_plan,
-            },
-        )?;
-        result.merge_split_solve(subproblem_result);
-        if result.solution.is_some() {
-            break; // not optimizing, stop immediately
-        }
-    }
+    let result = generate::solve_planning_problem(
+        &model,
+        &generate::SolveArgs {
+            optimize: command.options.optimize,
+            min_depth: command.options.min_depth.unwrap_or(0),
+            max_depth: command.options.max_depth.unwrap_or(u32::MAX),
+            plan_file: command.options.plan_file.clone(),
+            deadline,
+            approximate_plan: command.options.approximate_plan,
+        },
+    )?;
     println!("\n{result}\n");
     if let Some(report_dir) = command.options.report_dir.as_ref() {
         // export a report to store in the associated directory
@@ -408,7 +393,8 @@ fn solve_problem(command: &SolveProblem) -> Res<()> {
                 command.options.timeout_s.map(Duration::from_secs_f64),
             )
             .with_opt_flag("min-depth", command.options.min_depth)
-            .with_opt_flag("max-depth", command.options.max_depth),
+            .with_opt_flag("max-depth", command.options.max_depth)
+            .with_opt_flag("optimize", command.options.optimize.then_some(true)),
         );
         export::export_report_to_dir(report_dir, report)?;
     }
@@ -432,6 +418,7 @@ fn solve_finite_problem(command: &SolveFiniteProblem) -> Res<()> {
             plan_file: command.options.plan_file.clone(),
             deadline,
             approximate_plan: command.options.approximate_plan,
+            objective_upper_bound: None,
         },
     )?;
     println!("\n{result}\n");
