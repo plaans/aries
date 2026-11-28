@@ -962,3 +962,39 @@ max_depth = 8
 name = "ipc2023-delivery-numeric"
 path = "planning/problems/upf/ipc2023-delivery-numeric/problem.pddl"
 max_depth = 4
+
+# Problems with a maximization metric (supported through the MinimizeMetrics preprocessing)
+[[problems]]
+name = "ipc-2002-satellite-numeric-hard-automatic"
+path = "planning/ext/pddl/ipc-2002/domains/satellite-numeric-hard-automatic/instances/instance-1.pddl"
+max_depth = 0
+
+[[problems]]
+name = "ipc-2008-elevator-net-benefit-optimal-numeric-fluents"
+path = "planning/ext/pddl/ipc-2008/domains/elevator-net-benefit-optimal-numeric-fluents/instances/instance-1.pddl"
+max_depth = 0
+
+[[problems]]
+name = "ipc-2008-elevator-net-benefit-optimal-strips"
+path = "planning/ext/pddl/ipc-2008/domains/elevator-net-benefit-optimal-strips/instances/instance-1.pddl"
+max_depth = 0
+
+[[problems]]
+name = "ipc-2008-openstacks-net-benefit-optimal-strips-negative-preconditions"
+path = "planning/ext/pddl/ipc-2008/domains/openstacks-net-benefit-optimal-strips-negative-preconditions/instances/instance-1.pddl"
+max_depth = 5
+
+[[problems]]
+name = "ipc-2008-peg-solitaire-net-benefit-optimal-strips"
+path = "planning/ext/pddl/ipc-2008/domains/peg-solitaire-net-benefit-optimal-strips/instances/instance-1.pddl"
+max_depth = 0
+
+[[problems]]
+name = "ipc-2008-transport-net-benefit-optimal-numeric-fluents"
+path = "planning/ext/pddl/ipc-2008/domains/transport-net-benefit-optimal-numeric-fluents/instances/instance-1.pddl"
+max_depth = 0
+
+[[problems]]
+name = "ipc-2008-woodworking-net-benefit-optimal-numeric-fluents"
+path = "planning/ext/pddl/ipc-2008/domains/woodworking-net-benefit-optimal-numeric-fluents/instances/instance-1.pddl"
+max_depth = 0
