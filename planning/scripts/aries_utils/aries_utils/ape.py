@@ -26,9 +26,9 @@ class RSSMemoryLimitExceeded(subprocess.CalledProcessError):
         self.memory_limit_mb = memory_limit_mb
 
 
-def _rss_bytes_recursive(proc) -> int:
+def _rss_bytes_recursive(proc, children) -> int:
     total = proc.memory_info().rss
-    for child in proc.children(recursive=True):
+    for child in children:
         try:
             total += child.memory_info().rss
         except psutil.NoSuchProcess, psutil.AccessDenied:
@@ -262,15 +262,23 @@ class ApeRunner:
         limit_mb: int,
         exceeded: threading.Event,
         poll_interval: float = 0.01,
+        children_interval: float = 2.0,
     ) -> None:
         limit_bytes = limit_mb * 1024 * 1024
         try:
             proc = psutil.Process(proc_pid)
         except psutil.NoSuchProcess:
             return
+        children, children_due = [], 0.0
         while True:
             try:
-                rss = _rss_bytes_recursive(proc)
+                # Finding the children reads /proc for every process of the machine, which takes milliseconds on a busy node.
+                # This can slow ape down when they share one CPU.
+                # As such, it's scheduled every `children_interval` seconds only.
+                if time.monotonic() >= children_due:
+                    children = proc.children(recursive=True)
+                    children_due = time.monotonic() + children_interval
+                rss = _rss_bytes_recursive(proc, children)
                 if rss > limit_bytes:
                     print(
                         f"\nMemory limit exceeded ({limit_mb} MB, RSS={rss // 1024 // 1024} MB)"
