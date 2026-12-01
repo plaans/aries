@@ -23,7 +23,7 @@ impl PlanGenerationResult {
                 .and_then(|sol| sol.metrics.first())
                 .map(|obj| obj.to_f64().unwrap()),
             metrics: Default::default(),
-            objective_history: vec![],
+            objective_history: self.objective_history.clone(),
         }
         .with_metric(
             aries_bench_data::SolverMetric::NumConflicts,
