@@ -115,6 +115,9 @@ impl Fluents {
     pub fn iter(&self) -> impl Iterator<Item = &Fluent> + '_ {
         self.fluents.iter().map(|(_k, v)| v)
     }
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (FluentId, &mut Fluent)> + '_ {
+        self.fluents.iter_mut()
+    }
     pub fn iter_with_id(&self) -> impl Iterator<Item = (FluentId, &Fluent)> + '_ {
         self.fluents.iter()
     }

@@ -16,8 +16,9 @@ pub fn validate(model: &Model, plan: &SolutionPlan, _options: &Options) -> Res<V
     // we frame the problem as an optimization problem with no relaxation,
     // hence the solver is forced to reproduce the plan
     let opt_options = crate::optimize_plan::Options {
-        relaxation: vec![], // no relaxation
-        objectives: vec![], // unused
+        relaxation: vec![],     // no relaxation
+        objectives: vec![],     // unused
+        approximate_plan: None, // unused: no plan is written
     };
     let (mut solver, encoding, _sched) =
         encode_plan_optimization_problem(model, plan, Default::default(), &opt_options, true)?;

@@ -735,18 +735,37 @@ pub fn reify_expression_impl(
             };
             Ok(expr)
         }
-        planx::Expr::App(Fun::Div, args) if args.len() == 2 => {
+        planx::Expr::App(Fun::ExactDiv, args) if args.len() == 2 => {
             // numer / denom
             let numer = reify_expression(args[0], time, model, sched, binding, encoding)?;
             let denom = reify_expression(args[1], time, model, sched, binding, encoding)?;
             if let Ok(cst_denom) = IntCst::try_from(denom.clone())
-                && let Some(expr) = numer.try_divide(cst_denom)
+                && cst_denom != 0
+                && let Some(expr) = numer.clone().try_divide(cst_denom)
             {
                 // denom is a constant and numer is a linear expression that can be divided exactly
                 // while keeping everything integer.
                 Ok(expr)
             } else {
-                e.todo("Division cannot be simplified").failed()
+                // General case: the result is placed in a new integer variable `quotient`.
+                // The division has a real semantics, but it is known to be exact (which is guaranteed by the
+                // `intify` preprocessing that introduces it): `numer = quotient * denom`.
+                // Enforcing it explicitly guarantees that we never accept a non-integer result (which would deviate
+                // from the real semantics) if this guarantee was violated.
+                // We additionally post the integer division constraint (`quotient = numer / denom`), which is
+                // redundant with the exactness constraint except for imposing `denom != 0`, but propagates better.
+                let numer = reify_to_var(numer, sched, binding);
+                let denom = reify_to_var(denom, sched, binding);
+                let quotient = sched
+                    .model
+                    .new_optional_variable(INT_CST_MIN, INT_CST_MAX, binding.presence);
+                sched
+                    .model
+                    .enforce_scoped(eq_div(quotient, numer, denom), [binding.presence]);
+                sched
+                    .model
+                    .enforce_scoped(eq_mul(numer, quotient, denom), [binding.presence]);
+                Ok(quotient.into())
             }
         }
 
@@ -763,6 +782,25 @@ pub fn reify_expression_impl(
         planx::Expr::PlanLength => Ok(sched.num_actions.into()),
         planx::Expr::Makespan => Ok(sched.makespan.into()),
         _ => e.todo(format!("not supported [{e}]")).failed(),
+    }
+}
+
+/// Returns a variable that is equal to the expression in the scope of the binding.
+///
+/// The expression's variable is reused if the expression is a single variable, otherwise a new variable is introduced.
+fn reify_to_var(e: IntExp, sched: &mut Sched, binding: &Scope) -> Var {
+    let single_var = IntTerm::try_from(e.clone())
+        .and_then(VarCst::try_from)
+        .and_then(Var::try_from);
+    match single_var {
+        Ok(var) => var,
+        Err(_) => {
+            let var = sched
+                .model
+                .new_optional_variable(INT_CST_MIN, INT_CST_MAX, binding.presence);
+            sched.model.enforce_scoped(eq(var, e), [binding.presence]);
+            var
+        }
     }
 }
 

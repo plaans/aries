@@ -105,6 +105,9 @@ def main():
                 str(max_depth),
                 "-w",
                 str(out),
+                # write the non-decimal times (e.g. 1/3, with divisions) as decimals, which VAL can read (tolerance 1e-6)
+                "--approximate-plan",
+                "9",
                 timeout=timeout,
                 check=True,
             )

@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use idmap::DirectIdMap;
 
-use crate::{Expr, ExprId, ExprNode, Fluents, Message, Objects, Types, errors::Span};
+use crate::{Expr, ExprId, ExprNode, Fluents, Message, Objects, Type, Types, errors::Span};
 
 #[derive(Clone)]
 pub struct Environment {
@@ -9,6 +11,8 @@ pub struct Environment {
     pub fluents: Fluents,
     exprs: DirectIdMap<ExprId, ExprNode>,
     next_expr_id: u32,
+    /// True if time is discrete, i.e., all timepoints and durations are integers (see [`Environment::time_type`]).
+    discrete_time: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -25,8 +29,22 @@ impl Environment {
             fluents: Default::default(),
             exprs: Default::default(),
             next_expr_id: 0u32,
+            discrete_time: false,
         }
     }
+
+    /// Type of temporal expressions (timepoints, durations, makespan).
+    /// It is real by default and integer once time has been made discrete (see [`Environment::set_discrete_time`]).
+    pub fn time_type(&self) -> Type {
+        if self.discrete_time { Type::INT } else { Type::REAL }
+    }
+
+    /// Declares that all timepoints and durations are integers.
+    /// Note that this does not update the type of existing expressions (see [`Environment::retype`]).
+    pub(crate) fn set_discrete_time(&mut self) {
+        self.discrete_time = true;
+    }
+
     pub(super) fn get(&self, id: ExprId) -> &ExprNode {
         self.exprs.get(id).unwrap()
     }
@@ -54,6 +72,30 @@ impl Environment {
         let tpe = expr.tpe(self)?;
         let entry = self.exprs.get_mut(expr_id).unwrap();
         *entry = ExprNode::new(expr, tpe, span.into());
+        Ok(())
+    }
+
+    /// Recomputes the type of the given expressions and of all their sub-expressions.
+    /// This is necessary when the type of some of their components (fluents, time) has changed,
+    /// as the type of each expression is computed once, when it is interned.
+    pub(crate) fn retype(&mut self, roots: impl IntoIterator<Item = ExprId>) -> Result<(), Message> {
+        let mut retyped = HashSet::new();
+        for root in roots {
+            self.retype_rec(root, &mut retyped)?;
+        }
+        Ok(())
+    }
+
+    fn retype_rec(&mut self, expr_id: ExprId, retyped: &mut HashSet<ExprId>) -> Result<(), Message> {
+        if !retyped.insert(expr_id) {
+            return Ok(());
+        }
+        // sub-expressions must be retyped first, as the type of an expression depends on the one of its arguments
+        for child in crate::preprocessing::analysis::children(expr_id, self) {
+            self.retype_rec(child, retyped)?;
+        }
+        let tpe = self.get(expr_id).expr().tpe(self)?;
+        self.exprs.get_mut(expr_id).unwrap().set_tpe(tpe);
         Ok(())
     }
 }

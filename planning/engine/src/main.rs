@@ -389,6 +389,7 @@ fn solve_problem(command: &SolveProblem) -> Res<()> {
                 max_instances: depth,
                 plan_file: command.options.plan_file.clone(),
                 deadline,
+                approximate_plan: command.options.approximate_plan,
             },
         )?;
         result.merge_split_solve(subproblem_result);
@@ -430,6 +431,7 @@ fn solve_finite_problem(command: &SolveFiniteProblem) -> Res<()> {
             max_instances: command.options.max_instances,
             plan_file: command.options.plan_file.clone(),
             deadline,
+            approximate_plan: command.options.approximate_plan,
         },
     )?;
     println!("\n{result}\n");

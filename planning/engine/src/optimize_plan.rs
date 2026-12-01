@@ -65,6 +65,13 @@ pub struct Options {
     /// Overrides the metrics of the problem. If more than one is specified, the solver will do a lexicographic optimization.
     #[arg(short, long, num_args(0..))]
     pub objectives: Vec<Objective>,
+
+    /// If the plan has times that cannot be written exactly as decimal numbers (e.g. 1/3), write them
+    /// rounded to this number of decimals.
+    ///
+    /// Otherwise, they are written as exact fractions (e.g. `1/3`), which ape can read but which is not valid PDDL.
+    #[arg(long = "approximate-plan", value_name = "DECIMALS")]
+    pub approximate_plan: Option<u32>,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, Display, PartialEq, PartialOrd, Eq, Ord)]
@@ -135,7 +142,7 @@ pub fn optimize_plan(
         println!("> Found optimal solution\n");
         print_plan(&solution);
         let plan = encoding.plan(&solution).export(model)?;
-        plan.write_to_file(output_plan)?;
+        crate::export::write_plan(&plan, output_plan, options.approximate_plan)?;
 
         Ok(Some(plan))
     } else {
@@ -195,6 +202,9 @@ pub fn encode_plan_optimization_problem(
     options: &Options,
     support_explanation: bool,
 ) -> Res<(ExplainableSolver<RelaxableConstraint>, Encoding, Sched)> {
+    // the solver only supports integers
+    planx::preprocessing::check_integer_model(model)?;
+
     let mut encoding = Encoding::new();
 
     // build encoding of all objects: associates each object to a int value and each type to a range of values

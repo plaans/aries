@@ -34,6 +34,12 @@ impl ExprNode {
     pub fn new(expr: Expr, tpe: Type, span: Option<Span>) -> Self {
         Self { expr, tpe, span }
     }
+    pub(crate) fn expr(&self) -> &Expr {
+        &self.expr
+    }
+    pub(crate) fn set_tpe(&mut self, tpe: Type) {
+        self.tpe = tpe;
+    }
 }
 
 pub type TExpr<'env> = Env<'env, ExprId>;
@@ -162,9 +168,8 @@ impl Expr {
             Expr::Object(o) => Ok(o.tpe().into()),
             Expr::Param(p) => Ok(p.tpe().clone()),
             Expr::Exists(_, x) | Expr::Forall(_, x) => Ok(env.node(*x).tpe().clone()),
-            Expr::Duration | Expr::Makespan => Ok(Type::Real),
+            Expr::Duration | Expr::Makespan | Expr::Instant(_) => Ok(env.time_type()),
             Expr::ViolationCount(_) | Expr::PlanLength => Ok(Type::Int(IntInterval::at_least(0))),
-            Expr::Instant(_) => Ok(Type::Real),
         }
     }
 }
@@ -173,7 +178,13 @@ impl Expr {
 pub enum Fun {
     Plus,
     Minus,
+    /// Division (with a real semantics: `3 / 2 = 1.5`)
     Div,
+    /// Division that is known to be exact: if both operands are integers, the result is an integer.
+    ///
+    /// It has the same semantics as [`Fun::Div`], but is only introduced when the result is known to be an integer
+    /// (e.g. by the conversion of real-valued models into integer ones), which is reflected in its type.
+    ExactDiv,
     Mul,
     And,
     Or,
@@ -206,6 +217,16 @@ impl Fun {
                     Type::Real.accepts(*a, env)?;
                 }
                 Ok(Type::Real)
+            }
+            Fun::ExactDiv => {
+                let mut is_int = true;
+                for a in args_types {
+                    if !(env / *a).tpe().is_subtype_of(&Type::INT) {
+                        is_int = false;
+                    }
+                    Type::Real.accepts(*a, env)?;
+                }
+                if is_int { Ok(Type::INT) } else { Ok(Type::Real) }
             }
             And | Or | Implies => {
                 if self == &Fun::Implies && args_types.len() > 2 {
@@ -264,6 +285,7 @@ impl Display for Fun {
                 Fun::Plus => "+",
                 Fun::Minus => "-",
                 Fun::Div => "/",
+                Fun::ExactDiv => "exact/",
                 Fun::Mul => "*",
                 Fun::And => "and",
                 Fun::Or => "or",

@@ -1,3 +1,4 @@
+pub mod div;
 pub mod linear;
 pub mod max;
 pub mod mul;

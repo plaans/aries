@@ -135,7 +135,8 @@ impl<'a> NumericBounds<'a> {
         NumericBounds {
             env: &model.env,
             dt_max: crate::preprocessing::intify::temporal_precision(model)
-                .map(|precision| RealValue::new(1, precision.denom_lcm as i64)),
+                .and_then(|precision| precision.scaling())
+                .map(|scaling| RealValue::new(1, scaling as i64)),
             fluents,
         }
     }
@@ -152,7 +153,9 @@ impl<'a> NumericBounds<'a> {
             Expr::App(Fun::Mul, args) => (args.iter())
                 .map(|&a| self.bounds(a))
                 .fold(Bounds::singleton(RealValue::from_integer(1)), Bounds::mul),
-            Expr::App(Fun::Div, args) if args.len() == 2 => self.bounds(args[0]).div(self.bounds(args[1])),
+            Expr::App(Fun::Div | Fun::ExactDiv, args) if args.len() == 2 => {
+                self.bounds(args[0]).div(self.bounds(args[1]))
+            }
             _ => Bounds::UNKNOWN,
         }
     }

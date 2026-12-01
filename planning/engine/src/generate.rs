@@ -46,6 +46,13 @@ pub struct SolveOptions {
     #[arg(short = 'w', long = "write-plan")]
     pub plan_file: Option<PathBuf>,
 
+    /// If the plan has times that cannot be written exactly as decimal numbers (e.g. 1/3), write them
+    /// rounded to this number of decimals.
+    ///
+    /// Otherwise, they are written as exact fractions (e.g. `1/3`), which ape can read but which is not valid PDDL.
+    #[arg(long = "approximate-plan", value_name = "DECIMALS")]
+    pub approximate_plan: Option<u32>,
+
     /// If provided, the benchmark report will be written to a file in this directory.
     #[arg(short = 'r', long = "write-report")]
     pub report_dir: Option<PathBuf>,
@@ -75,6 +82,13 @@ pub struct SolveFiniteOptions {
     #[arg(short = 'w', long = "write-plan")]
     pub plan_file: Option<PathBuf>,
 
+    /// If the plan has times that cannot be written exactly as decimal numbers (e.g. 1/3), write them
+    /// rounded to this number of decimals.
+    ///
+    /// Otherwise, they are written as exact fractions (e.g. `1/3`), which ape can read but which is not valid PDDL.
+    #[arg(long = "approximate-plan", value_name = "DECIMALS")]
+    pub approximate_plan: Option<u32>,
+
     /// If provided, the benchmark report will be written to a file in this directory.
     #[arg(short = 'r', long = "write-report")]
     pub report_dir: Option<PathBuf>,
@@ -85,6 +99,8 @@ pub struct SolveFiniteArgs {
     pub max_instances: u32,
     pub plan_file: Option<PathBuf>,
     pub deadline: Option<Instant>,
+    /// Number of decimals to round the non-decimal times of the written plan to (see [`export::write_plan`]).
+    pub approximate_plan: Option<u32>,
 }
 
 pub struct PlanGenerationResult {
@@ -183,7 +199,7 @@ pub fn solve_finite_planning_problem(model: &Model, options: &SolveFiniteArgs) -
         );
         print(solution);
         let plan = encoding.plan(solution).export(model)?;
-        plan.write_to_file(options.plan_file.as_ref())?;
+        export::write_plan(&plan, options.plan_file.as_deref(), options.approximate_plan)?;
         Some(plan)
     } else {
         println!("No solution !!!!");
@@ -226,7 +242,8 @@ fn encode_finite_planning_problem(
                 optimize_plan::Relaxation::ActionPresence,
                 optimize_plan::Relaxation::StartTime,
             ],
-            objectives: vec![], // unused, TODO: remove from parameters
+            objectives: vec![],     // unused, TODO: remove from parameters
+            approximate_plan: None, // unused: no plan is written
         },
         false,
     )
@@ -255,6 +272,7 @@ mod tests {
             max_instances: 2,
             plan_file: None,
             deadline: None,
+            approximate_plan: None,
         };
         solve_finite_planning_problem(&model, &args).unwrap().status
     }

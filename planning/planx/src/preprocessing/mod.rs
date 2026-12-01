@@ -10,7 +10,7 @@ mod split_predicates;
 
 pub use annotate_transitions::annotate_transitions;
 pub use erase_unusable_effects::erase_unusable_effects;
-pub use intify::convert_reals_to_int;
+pub use intify::{check_integer_model, convert_reals_to_int};
 pub use lift_predicates::lift_predicates_to_state_functions;
 pub use merge_conditions::merge_conditions;
 pub use merge_effect_condition::merge_effect_conditions;
