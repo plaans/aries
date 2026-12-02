@@ -6,6 +6,7 @@ mod lift_predicates;
 mod merge_conditions;
 mod merge_effect_condition;
 mod merge_erase_assign;
+mod only_minimize_metrics;
 mod split_predicates;
 
 pub use annotate_transitions::annotate_transitions;
@@ -15,6 +16,7 @@ pub use lift_predicates::lift_predicates_to_state_functions;
 pub use merge_conditions::merge_conditions;
 pub use merge_effect_condition::merge_effect_conditions;
 pub use merge_erase_assign::merge_erase_assign_effects;
+pub use only_minimize_metrics::only_minimize_metrics;
 pub use split_predicates::split_predicates;
 
 use crate::{Model, Res, SolutionPlan};
@@ -54,6 +56,9 @@ pub enum ModelTransformation {
     MergeEraseAssign,
     /// Annotates conditions and effects forming transitions and borrows. See [`annotate_transitions`].
     AnnotateTransitions,
+    /// Replaces maximization metrics by minimization ones, so that the model only has minimization metrics.
+    /// See [`only_minimize_metrics`].
+    OnlyMinimizeMetrics,
 }
 
 /// Applies a built-in transformation to the model.
@@ -86,6 +91,10 @@ pub fn apply_transformation(mut model: Model, transformation: ModelTransformatio
         }
         ModelTransformation::AnnotateTransitions => {
             annotate_transitions(&mut model)?;
+            Ok(model)
+        }
+        ModelTransformation::OnlyMinimizeMetrics => {
+            only_minimize_metrics(&mut model)?;
             Ok(model)
         }
     }

@@ -15,7 +15,6 @@ IGNORE_LIST = [
     "zenotravel-time-simple-automatic",  # union types
     "satellite-complex-time-windows-strips",  # bad interaction overall/TIL (bug in VAL? want an overall condition to be enforced at start)
     "satellite-time-time-windows-strips",  # same?
-    "pipesworld-preferences-complex",  # maximization metric
     "storage-preferences-complex",  # union types
     "ipc-2006/domains/storage-time",  # union type
     "ipc-2006/domains/trucks-preferences-complex", # forall in cond

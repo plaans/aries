@@ -10,6 +10,7 @@ pub const DEFAULT_MODEL_TRANSFORMATIONS: &[ModelTransformation] = &[
     ModelTransformation::MergeEffectCondition,
     ModelTransformation::MergeEraseAssign,
     ModelTransformation::AnnotateTransitions,
+    ModelTransformation::OnlyMinimizeMetrics,
     ModelTransformation::Intify,
 ];
 
