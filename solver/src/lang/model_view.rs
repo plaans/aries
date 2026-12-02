@@ -50,6 +50,10 @@ pub trait ModelView: Dom {
     /// Adds a user-provided propagator to the CP engine, treated as a black-box by the engine.
     fn enforce_user_propagator(&mut self, propagator: impl UserPropagator + 'static);
 
+    /// Declares that at most one of the `members` is true when `scope` holds (see [`crate::model::AmoGroup`]).
+    /// This is a structural annotation for the search: the property must be enforced by constraints of the model.
+    fn add_amo_group(&mut self, scope: Lit, members: Vec<Lit>);
+
     /// Half-reifies a boolean expression into a literal `l` such that `l -> bool_expr`
     /// and returns `l`.
     ///
@@ -209,6 +213,10 @@ where
 
     fn enforce_user_propagator(&mut self, propagator: impl UserPropagator + 'static) {
         self.get_model_mut().enforce_user_propagator(propagator);
+    }
+
+    fn add_amo_group(&mut self, scope: Lit, members: Vec<Lit>) {
+        self.get_model_mut().add_amo_group(scope, members);
     }
 
     fn decompose_scope(&self, scope: Lit) -> Conjunction {

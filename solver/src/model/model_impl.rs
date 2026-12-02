@@ -37,6 +37,17 @@ impl std::fmt::Display for Constraint {
     }
 }
 
+/// A group of literals of which at most one is true whenever `scope` is true.
+///
+/// This is a structural annotation for the search (e.g. to branch on the group as a whole): declaring a group does
+/// not constrain the model, the property must be enforced by its constraints (as done by
+/// [`crate::lang::constraints::AtMostOne`]). A literal may belong to several groups.
+#[derive(Clone, Debug)]
+pub struct AmoGroup {
+    pub scope: Lit,
+    pub members: Vec<Lit>,
+}
+
 /// Defines the structure of a model: variables names, types, relations, ...
 #[derive(Clone)]
 pub struct ModelShape<Lbl> {
@@ -44,6 +55,8 @@ pub struct ModelShape<Lbl> {
     pub(crate) constraints: Vec<Constraint>,
     pub(crate) labels: VariableLabels<Lbl>,
     pub(crate) conjunctive_scopes: Scopes,
+    /// At-most-one groups declared as hints for the search.
+    pub amo_groups: Vec<AmoGroup>,
 }
 
 impl<Lbl: Label> ModelShape<Lbl> {
@@ -53,6 +66,7 @@ impl<Lbl: Label> ModelShape<Lbl> {
             constraints: Default::default(),
             labels: Default::default(),
             conjunctive_scopes: Default::default(),
+            amo_groups: Default::default(),
         }
     }
 
@@ -139,6 +153,12 @@ impl<Lbl: Label> Model<Lbl> {
             shape: ModelShape::new(),
             state: Domains::new(),
         }
+    }
+
+    /// Declares a group of literals of which at most one is true when `scope` is true (see [`AmoGroup`]).
+    /// This is only an annotation for the search: the property must be enforced by the constraints of the model.
+    pub fn add_amo_group(&mut self, scope: Lit, members: Vec<Lit>) {
+        self.shape.amo_groups.push(AmoGroup { scope, members });
     }
 
     pub fn new_bvar(&mut self, label: impl Into<Lbl>) -> BVar {
