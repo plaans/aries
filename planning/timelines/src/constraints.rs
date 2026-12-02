@@ -1,6 +1,7 @@
 pub mod grounding;
 pub mod symmetry;
 
+use aries_env_param::EnvParam;
 use aries_solver::lang::ModelView;
 use aries_solver::prelude::*;
 
@@ -8,10 +9,15 @@ use aries_solver::core::{
     literals::{ConjunctionBuilder, DisjunctionBuilder},
     views::Dom,
 };
-use aries_solver::lang::constraints::Element;
+use aries_solver::lang::constraints::{AtMostOne, Element};
 use aries_solver::lang::exclusive_choice::exclu_choice;
 
 use crate::{boxes::Segment, effects::EffectOp, *};
+
+/// If true, an [`AtMostOne`] constraint is posted on the establishers of each condition.
+/// It is redundant (implied by effect coherence) but strengthens propagation and lets the search branch
+/// on the group of establishers as a whole.
+pub static AMO_ESTABLISHERS: EnvParam<bool> = EnvParam::new("ARIES_AMO_ESTABLISHERS", "true");
 
 /// Constraint that enforces the [`Sched::makespan`] variable to be equal to the
 /// maximum end time of tasks, or zero in the absence of tasks.
@@ -296,6 +302,8 @@ impl BoolExpr<SchedEncoder> for HasValueAt {
 
         // compute assign establisehrs. Those are exclusive (by effect coherence) so half reification is sufficient
         let mut establishers = Element::new();
+        // literals of the establishers, of which at most one is true (by effect coherence)
+        let mut establisher_lits = Vec::new();
         for &(eff_id, eff) in &relevant_effects {
             let _span = tracing::debug_span!("Establisher");
             let _span = _span.enter();
@@ -320,6 +328,7 @@ impl BoolExpr<SchedEncoder> for HasValueAt {
                 let establishes = conjuncts.implicant(ctx); // presence should be the same as self.presence?
                 ctx.add_assertion(or([!self.prez, ctx.presence(establishes), !establishes]));
                 establishers.add_option(establishes, assignment);
+                establisher_lits.push(establishes);
                 supports.push((eff_id, establishes));
             }
         }
@@ -329,6 +338,12 @@ impl BoolExpr<SchedEncoder> for HasValueAt {
         {
             let _span = tracing::debug_span!("main");
             let _span = _span.enter();
+            if AMO_ESTABLISHERS.get() {
+                // When the condition holds, exactly one establisher is true: at least one by the element
+                // constraint below, at most one by effect coherence. The at-most-one is thus redundant.
+                let scope = if step_contributors.is_empty() { l } else { self.prez };
+                AtMostOne::new(establisher_lits).opt_enforce_if(scope, ctx);
+            }
             if step_contributors.is_empty() {
                 // there are no steps, we can use self.value as the base_variable (which is equivalent to the previous encoding?)
                 establishers.enforce_eq_if(l, self.value, ctx);
