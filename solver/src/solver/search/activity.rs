@@ -5,6 +5,7 @@ use crate::core::literals::Watches;
 use crate::core::state::{Conflict, Event, Explainer, IntDomain};
 use crate::model::{Label, Model};
 use crate::prelude::*;
+use crate::solver::search::amo::{GroupMembership, ValueHints};
 use crate::solver::search::{Decision, SearchControl};
 use crate::solver::stats::Stats;
 use aries_env_param::EnvParam;
@@ -15,6 +16,7 @@ pub static INITIALLY_ALLOWED_CONFLICTS: EnvParam<u64> = EnvParam::new("ARIES_SMT
 pub static INCREASE_RATIO_FOR_ALLOWED_CONFLICTS: EnvParam<f32> =
     EnvParam::new("ARIES_SMT_INCREASE_RATIO_FOR_ALLOWED_CONFLICTS", "1.5");
 pub static USE_LNS: EnvParam<bool> = EnvParam::new("ARIES_ACTIVITY_USES_LNS", "true");
+pub static USE_AMO_GROUPS: EnvParam<bool> = EnvParam::new("ARIES_ACTIVITY_USES_AMO_GROUPS", "true");
 
 #[derive(Clone)]
 pub struct BranchingParams {
@@ -24,6 +26,11 @@ pub struct BranchingParams {
     pub solution_guidance: bool,
     pub allowed_conflicts: u64,
     pub increase_ratio_for_allowed_conflicts: f32,
+    /// If true, the at-most-one groups of the model (see [`crate::model::AmoGroup`]) are exploited:
+    ///  - a conflict bumps the activity of all members of the groups of its variables,
+    ///  - a decision on a member of a group (whose scope holds and with no true member) is replaced by setting
+    ///    its preferred member to true (by value hint, then activity, then order in the group).
+    pub use_amo_groups: bool,
 }
 
 impl Default for BranchingParams {
@@ -33,6 +40,7 @@ impl Default for BranchingParams {
             solution_guidance: USE_LNS.get(),
             allowed_conflicts: INITIALLY_ALLOWED_CONFLICTS.get(),
             increase_ratio_for_allowed_conflicts: INCREASE_RATIO_FOR_ALLOWED_CONFLICTS.get(),
+            use_amo_groups: USE_AMO_GROUPS.get(),
         }
     }
 }
@@ -67,6 +75,12 @@ pub struct ActivityBrancher<Lbl> {
     /// Essentially a `Map<Lit, Set<Var>>`
     presences: Watches<Var>,
     cursor: ObsTrailCursor<Event>,
+    /// At-most-one groups of the model.
+    groups: GroupMembership,
+    /// Preferences on the value of literals, used to choose among the members of a group.
+    value_hints: ValueHints,
+    /// Buffer for the variables whose activity is bumped on a conflict.
+    bumped: hashbrown::HashSet<Var>,
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +114,9 @@ impl<Lbl: Label> ActivityBrancher<Lbl> {
             num_processed_var: 0,
             presences: Default::default(),
             cursor: ObsTrailCursor::new(),
+            groups: Default::default(),
+            value_hints: Default::default(),
+            bumped: Default::default(),
         }
     }
 
@@ -109,6 +126,9 @@ impl<Lbl: Label> ActivityBrancher<Lbl> {
     }
 
     pub fn import_vars(&mut self, model: &Model<Lbl>) {
+        if self.params.use_amo_groups {
+            self.groups.import(model);
+        }
         if self.num_processed_var < model.state.num_variables() {
             let mut count = 0;
             // go through the model's variables and declare any newly declared variable
@@ -178,6 +198,8 @@ impl<Lbl: Label> ActivityBrancher<Lbl> {
                     (self.params.allowed_conflicts as f32 * self.params.increase_ratio_for_allowed_conflicts) as u64;
 
                 Some(Decision::Restart)
+            } else if let Some(member) = self.grouped_decision(v, model) {
+                Some(Decision::SetLiteral(member))
             } else {
                 // determine value for literal:
                 // - first from per-variable preferred assignments
@@ -217,6 +239,35 @@ impl<Lbl: Label> ActivityBrancher<Lbl> {
 
     pub fn set_default_value(&mut self, var: Var, val: IntCst) {
         self.default_assignment.values.insert(var, val);
+    }
+
+    /// Sets a preference on the value of a literal, in `[0, 1]` (see [`ValueHints`]), e.g. from an LP relaxation.
+    /// It decides which member of an at-most-one group is tried first, and takes precedence over the last solution.
+    pub fn set_value_hint(&mut self, lit: Lit, value: f32) {
+        self.value_hints.set(lit, value)
+    }
+
+    /// Removes all value hints set with [`Self::set_value_hint`].
+    pub fn clear_value_hints(&mut self) {
+        self.value_hints.clear()
+    }
+
+    /// The member of an at-most-one group to set to true instead of deciding on `v`, if any.
+    /// Members are ordered by value hint (explicit hints, then the last solution), then by activity.
+    fn grouped_decision(&self, v: Var, model: &Model<Lbl>) -> Option<Lit> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        let hint = |m: Lit| {
+            self.value_hints.get(m).or_else(|| {
+                // 1 if the literal holds for the value of its variable in the last solution, 0 otherwise
+                let var = m.variable();
+                (self.default_assignment.values.get(var))
+                    .map(|&val| f32::from(Lit::geq(var, val).entails(m) || Lit::leq(var, val).entails(m)))
+            })
+        };
+        self.groups
+            .grouped_decision(v, model, hint, |var| self.heap.activity(var))
     }
 
     /// Increase the activity of the variable and perform an reordering in the queue.
@@ -495,6 +546,23 @@ impl<Lbl: Label> SearchControl<Lbl> for ActivityBrancher<Lbl> {
         self.heap.decay_activities();
         for b in clause.literals() {
             self.bump_activity(b.variable(), model);
+        }
+        if !self.groups.is_empty() {
+            // the members of the groups of the variables of the clause share their activity
+            // (`take` the fields to borrow them while bumping, they are restored below)
+            let mut bumped = std::mem::take(&mut self.bumped);
+            let groups = std::mem::take(&mut self.groups);
+            bumped.extend(clause.literals().iter().map(|l| l.variable()));
+            for b in clause.literals() {
+                for m in groups.mates(b.variable()) {
+                    if bumped.insert(m) {
+                        self.bump_activity(m, model);
+                    }
+                }
+            }
+            bumped.clear();
+            self.bumped = bumped;
+            self.groups = groups;
         }
     }
 
