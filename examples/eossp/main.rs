@@ -26,6 +26,10 @@ pub struct Args {
     #[arg(short, long)]
     pub timeout: Option<u32>,
 
+    /// Disable energy constraints.
+    #[arg(short, long)]
+    pub no_energy: bool,
+
     /// If set, a summary of the run will be saved in the indicated directory.
     /// This option is intended to ease the collection of benchmark results with `aries-bench`
     #[arg(short, long)]
@@ -301,7 +305,7 @@ pub struct Encoding {
 }
 
 impl Encoding {
-    pub fn new(model: &mut Model, instance: &Instance) -> Encoding {
+    pub fn new(model: &mut Model, instance: &Instance, use_energy: bool) -> Encoding {
         let task_vars: Vec<TaskVar> = instance
             .tasks
             .iter()
@@ -342,13 +346,15 @@ impl Encoding {
                         // before_ij => end_i + duration_ij <= start_j
                         model.enforce_if(before_ij, leq(task_var_i.end() + label_ij.duration, task_var_j.start));
 
-                        label_ij.energy.enforce_if(
-                            model,
-                            before_ij,
-                            task_var_i.energy_at_end,
-                            task_var_j.energy_at_start,
-                            instance.energy_max,
-                        );
+                        if use_energy {
+                            label_ij.energy.enforce_if(
+                                model,
+                                before_ij,
+                                task_var_i.energy_at_end,
+                                task_var_j.energy_at_start,
+                                instance.energy_max,
+                            );
+                        }
                     }
                     None => model.enforce(!before_ij),
                 }
@@ -359,13 +365,15 @@ impl Encoding {
                         // before_ji => end_j + duration_ji <= start_i
                         model.enforce_if(before_ji, leq(task_var_j.end() + label_ji.duration, task_var_i.start));
 
-                        label_ji.energy.enforce_if(
-                            model,
-                            before_ji,
-                            task_var_j.energy_at_end,
-                            task_var_i.energy_at_start,
-                            instance.energy_max,
-                        );
+                        if use_energy {
+                            label_ji.energy.enforce_if(
+                                model,
+                                before_ji,
+                                task_var_j.energy_at_end,
+                                task_var_i.energy_at_start,
+                                instance.energy_max,
+                            );
+                        }
                     }
                     None => model.enforce(!before_ji),
                 }
@@ -394,7 +402,7 @@ fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
 
     let mut model = Model::new();
 
-    let encoding = Encoding::new(&mut model, &instance);
+    let encoding = Encoding::new(&mut model, &instance, !args.no_energy);
 
     let mut solver = Solver::new(model);
     // let mut solver = search::get_solver(solver, &args.search, &encoding);
@@ -470,7 +478,9 @@ fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
             flags: Default::default(),
         };
 
-        let problem = problem.with_flag("model", "before");
+        let model_type = if args.no_energy { "none" } else { "before" };
+
+        let problem = problem.with_flag("model", model_type);
 
         // if let Some(lb) = args.lower_bound {
         //     problem.flags.insert("lb".to_string(), lb.to_string());
