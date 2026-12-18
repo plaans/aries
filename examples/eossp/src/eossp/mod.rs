@@ -6,6 +6,7 @@ mod label;
 mod task;
 mod task_var;
 mod transition;
+mod triangle;
 mod window;
 
 pub use encoding::Encoding;
@@ -16,4 +17,5 @@ pub use label::Label;
 pub use task::Task;
 pub use task_var::TaskVar;
 pub use transition::Transition;
+pub use triangle::TriangleInfo;
 pub use window::Window;

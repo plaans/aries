@@ -6,16 +6,19 @@ use std::{
 use aries_bench_data::IntermediateResult;
 use aries_eossp::eossp::*;
 use aries_solver::{prelude::*, solver::Exit};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
-/// Command line arguments.
+/// Analyze an EOSSP instance.
 #[derive(Parser, Debug)]
-#[command(
-    version,
-    about = "EOSSP solver using Aries.",
-    long_about = None
-)]
-pub struct Args {
+pub struct AnalyzeArgs {
+    /// EOSSP instance.
+    #[arg(value_name = "FILE")]
+    pub instance: PathBuf,
+}
+
+/// Solve an EOSSP instance.
+#[derive(Parser, Debug)]
+pub struct SolveArgs {
     /// EOSSP instance.
     #[arg(value_name = "FILE")]
     pub instance: PathBuf,
@@ -28,10 +31,22 @@ pub struct Args {
     #[arg(short, long)]
     pub no_energy: bool,
 
-    /// If set, a summary of the run will be saved in the indicated directory.
-    /// This option is intended to ease the collection of benchmark results with `aries-bench`
+    /// Save run results in the given directory.
     #[arg(short, long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    Analyze(AnalyzeArgs),
+    Solve(SolveArgs),
+}
+
+/// EOSSP solver using Aries.
+#[derive(Parser, Debug)]
+pub struct Args {
+    #[command(subcommand)]
+    command: Command,
 }
 
 pub fn make_sequence(solution: &Solution, task_vars: &Vec<TaskVar>) -> Vec<usize> {
@@ -45,7 +60,7 @@ pub fn make_sequence(solution: &Solution, task_vars: &Vec<TaskVar>) -> Vec<usize
     sequence
 }
 
-pub fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
+pub fn solve(args: &SolveArgs) -> anyhow::Result<()> {
     let deadline = args
         .timeout
         .map(|duration| SearchLimit::Deadline(Instant::now() + Duration::from_secs(duration as u64)))
@@ -53,7 +68,7 @@ pub fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
 
     let start_time = std::time::Instant::now();
 
-    let instance = Instance::read(instance_file);
+    let instance = Instance::read(&args.instance);
 
     // let lower_bound = (args.lower_bound.unwrap_or(0)).max(pb.makespan_lower_bound() as u32);
     // println!("Initial lower bound: {lower_bound}");
@@ -97,7 +112,7 @@ pub fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
             // };
             println!(
                 "XX\t{}\t{}\t{}",
-                instance_file.to_str().unwrap(),
+                args.instance.to_str().unwrap(),
                 optimum,
                 start_time.elapsed().as_secs_f64()
             );
@@ -128,7 +143,7 @@ pub fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
 
     if let Some(report_dir) = args.report.as_ref() {
         let problem = aries_bench_data::Problem {
-            name: instance_file.to_str().unwrap().into(),
+            name: args.instance.to_str().unwrap().into(),
             timeout: args
                 .timeout
                 .map(|t| Duration::from_secs(t as u64))
@@ -176,12 +191,26 @@ pub fn solve(instance_file: &PathBuf, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn analyze(args: &AnalyzeArgs) -> anyhow::Result<()> {
+    let instance = Instance::read(&args.instance);
+
+    let triangle_info = TriangleInfo::new(&instance);
+
+    let json = serde_json::to_string(&triangle_info).unwrap();
+    println!("{json}");
+
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).init();
 
     let args = Args::parse();
 
-    solve(&args.instance, &args)
+    match args.command {
+        Command::Solve(solve_args) => solve(&solve_args),
+        Command::Analyze(analyze_args) => analyze(&analyze_args),
+    }
 
     // let instance = Instance::read(&args.instance);
 
