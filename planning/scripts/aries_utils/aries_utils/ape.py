@@ -240,7 +240,7 @@ class ApeRunner:
             proc.communicate()
             raise
         finally:
-            monitor.join(timeout=2)
+            monitor.join(timeout=5.0)
 
         result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
@@ -262,7 +262,7 @@ class ApeRunner:
         limit_mb: int,
         exceeded: threading.Event,
         poll_interval: float = 0.01,
-        children_interval: float = 2.0,
+        children_interval: float = 5.0,
     ) -> None:
         limit_bytes = limit_mb * 1024 * 1024
         try:
