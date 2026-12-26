@@ -180,6 +180,8 @@ pub struct ObsTrail<V> {
     /// Total number of backtracks that have ever been performed on the trail.
     /// Needed for cursors synchronisation.
     num_total_backtracks: u64,
+    /// Total number of events ever pushed since the trail was created.
+    num_total_events: u64,
 }
 impl<V> Default for ObsTrail<V> {
     fn default() -> Self {
@@ -193,10 +195,16 @@ impl<V> ObsTrail<V> {
             backtrack_points: Default::default(),
             last_backtracks_stack: Default::default(),
             num_total_backtracks: 0,
+            num_total_events: 0,
         }
     }
     pub fn len(&self) -> usize {
         self.events.len()
+    }
+
+    /// Total number of events ever pushed since the trail was created.
+    pub fn num_total_events(&self) -> u64 {
+        self.num_total_events
     }
 
     pub fn next_slot(&self) -> EventIndex {
@@ -206,6 +214,7 @@ impl<V> ObsTrail<V> {
     pub fn push(&mut self, value: V) -> EventIndex {
         let id = self.next_slot();
         self.events.push(value);
+        self.num_total_events += 1;
         id
     }
     pub fn pop(&mut self) -> Option<V> {
@@ -215,7 +224,9 @@ impl<V> ObsTrail<V> {
         self.events.last()
     }
     pub fn append<Vs: IntoIterator<Item = V>>(&mut self, values: Vs) {
+        let len = self.events.len();
         self.events.extend(values);
+        self.num_total_events += (self.events.len() - len) as u64;
     }
 
     /// Creates a new reader for this queue

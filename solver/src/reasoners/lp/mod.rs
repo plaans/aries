@@ -103,6 +103,17 @@ pub struct LpOptions {
     ///
     /// The default value is controlled by [`LP_ADAPTIVE_AFTER_PIVOTS`].
     pub adaptive_perturbations_after_pivots: u64,
+    /// If positive, the simplex is limited by a work credit instead of the pivots: the credit grows by this much
+    /// work (see [`aries_lp::Deadline::Work`]) for each bound update in the solver, and the checks spend it.
+    /// Unused credit is kept for later checks, up to [`Self::max_work_credit`].
+    ///
+    /// The default value is controlled by [`LP_WORK_CREDIT_PER_UPDATE`].
+    pub work_credit_per_update: f64,
+    /// Maximum work credit kept for later checks (see [`Self::work_credit_per_update`]), which bounds how long a single
+    /// check may run after a period where the LP spent less than its allowance.
+    ///
+    /// The default value is controlled by [`LP_MAX_WORK_CREDIT`].
+    pub max_work_credit: f64,
 }
 
 impl Default for LpOptions {
@@ -114,6 +125,8 @@ impl Default for LpOptions {
             pivots_per_decision: LP_PIVOTS_PER_DECISION.get(),
             adaptive_perturbations: LP_ADAPTIVE_PERTURB.get(),
             adaptive_perturbations_after_pivots: LP_ADAPTIVE_AFTER_PIVOTS.get(),
+            work_credit_per_update: LP_WORK_CREDIT_PER_UPDATE.get(),
+            max_work_credit: LP_MAX_WORK_CREDIT.get(),
         }
     }
 }
@@ -135,6 +148,12 @@ pub static LP_ADAPTIVE_PERTURB: EnvParam<bool> = EnvParam::new("ARIES_LP_ADAPTIV
 
 /// After how many dual pivots of a check the perturbations adapt (see [`LpOptions::adaptive_perturbations`]).
 pub static LP_ADAPTIVE_AFTER_PIVOTS: EnvParam<u64> = EnvParam::new("ARIES_LP_ADAPTIVE_AFTER_PIVOTS", "500");
+
+/// Work credit of the simplex per bound update in the solver (see [`LpOptions::work_credit_per_update`]); 0 disables it.
+pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WORK_CREDIT_PER_UPDATE", "0");
+
+/// Maximum work credit kept for later checks (see [`LpOptions::max_work_credit`]).
+pub static LP_MAX_WORK_CREDIT: EnvParam<f64> = EnvParam::new("ARIES_LP_MAX_WORK_CREDIT", "inf");
 
 /// An upper or lower bound constraint on a single LP variable.
 #[derive(Debug, Clone, Copy)]
@@ -301,6 +320,11 @@ pub struct Lp {
     /// Setting this `INFINITY` will remove any limit on the pivots (useful for testing).
     /// Setting it `-INFINITY` will disallow any pivot operation.
     total_allowed_pivots: f64,
+    /// Total work credit of the simplex since its start, spent or not
+    /// (see [`LpOptions::work_credit_per_update`]).
+    total_work_credit: f64,
+    /// Number of events pushed on the solver's trail when the work credit last grew.
+    num_credited_updates: u64,
 }
 
 impl Default for Lp {
@@ -339,6 +363,8 @@ impl Lp {
 
             options,
             total_allowed_pivots: LP_INITIALLY_ALLOWED_PIVOTS.get(),
+            total_work_credit: 0.0,
+            num_credited_updates: 0,
         }
     }
     /// Activate propagation and constraints registration of the LP
@@ -647,6 +673,9 @@ impl Lp {
     /// Note that the deadline is expressed in a maximum number of pivots over the entire
     /// lifetime of the reasoner.
     fn lp_dealine(&self) -> aries_lp::Deadline {
+        if self.options.work_credit_per_update > 0.0 {
+            return aries_lp::Deadline::Work(self.total_work_credit.max(0.0) as u64);
+        }
         let max_pivots = if self.total_allowed_pivots == f64::INFINITY {
             usize::MAX
         } else if self.total_allowed_pivots <= 0.0 {
@@ -655,6 +684,19 @@ impl Lp {
             self.total_allowed_pivots.floor() as usize
         };
         aries_lp::Deadline::NumPivots(max_pivots)
+    }
+
+    /// Grows the work credit by [`LpOptions::work_credit_per_update`] for each bound update since the last call,
+    /// keeping at most [`LpOptions::max_work_credit`] unspent.
+    fn grow_work_credit(&mut self, domains: &Domains) {
+        let num_updates = domains.trail().num_total_events();
+
+        let a = self.total_work_credit
+            + self.options.work_credit_per_update * (num_updates - self.num_credited_updates) as f64;
+        let b = self.solver.lp.solver_stats().work() as f64 + self.options.max_work_credit;
+
+        self.total_work_credit = a.min(b);
+        self.num_credited_updates = num_updates;
     }
 }
 
@@ -666,6 +708,10 @@ impl Theory for Lp {
     fn propagate(&mut self, domains: &mut Domains) -> Result<(), Contradiction> {
         if !self.options.propagation_active || !self.options.enable {
             return Ok(());
+        }
+
+        if self.options.work_credit_per_update > 0.0 {
+            self.grow_work_credit(domains);
         }
 
         // the domains in the CP solver. We are not allowed to operate on them but
