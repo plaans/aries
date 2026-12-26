@@ -67,7 +67,8 @@ impl LUFactors {
         self.lower.nondiag.nnz() + self.upper.nondiag.nnz() + self.lower.cols()
     }
 
-    pub fn solve_dense(&self, rhs: &mut [f64], scratch: &mut ScratchSpace) {
+    /// Returns the number of entries processed by the triangular solves (see [`crate::solver::Stats::lu_work`]).
+    pub fn solve_dense(&self, rhs: &mut [f64], scratch: &mut ScratchSpace) -> u64 {
         scratch.dense_rhs.resize(rhs.len(), 0.0);
 
         if let Some(row_perm) = &self.row_perm {
@@ -78,8 +79,8 @@ impl LUFactors {
             scratch.dense_rhs.copy_from_slice(rhs);
         }
 
-        tri_solve_dense(&self.lower, Triangle::Lower, &mut scratch.dense_rhs);
-        tri_solve_dense(&self.upper, Triangle::Upper, &mut scratch.dense_rhs);
+        let mut work = tri_solve_dense(&self.lower, Triangle::Lower, &mut scratch.dense_rhs);
+        work += tri_solve_dense(&self.upper, Triangle::Upper, &mut scratch.dense_rhs);
 
         if let Some(col_perm) = &self.col_perm {
             for i in 0..rhs.len() {
@@ -88,17 +89,19 @@ impl LUFactors {
         } else {
             rhs.copy_from_slice(&scratch.dense_rhs);
         }
+        work
     }
 
-    pub fn solve(&self, rhs: &mut ScatteredVec, scratch: &mut ScratchSpace) {
+    /// Returns the number of entries processed by the triangular solves (see [`crate::solver::Stats::lu_work`]).
+    pub fn solve(&self, rhs: &mut ScatteredVec, scratch: &mut ScratchSpace) -> u64 {
         let n = rhs.len();
         if rhs.nonzero.len() as f64 > DENSE_SOLVE_THRESHOLD * n as f64
             || self.result_density.get() > DENSE_SOLVE_THRESHOLD
         {
-            self.solve_scattered_densely(rhs, scratch);
+            let work = self.solve_scattered_densely(rhs, scratch);
             let density = rhs.nonzero.len() as f64 / n.max(1) as f64;
             self.result_density.set(0.9 * self.result_density.get() + 0.1 * density);
-            return;
+            return work;
         }
 
         if let Some(row_perm) = &self.row_perm {
@@ -113,8 +116,8 @@ impl LUFactors {
             std::mem::swap(&mut scratch.rhs, rhs);
         }
 
-        tri_solve_sparse(&self.lower, scratch);
-        tri_solve_sparse(&self.upper, scratch);
+        let mut work = tri_solve_sparse(&self.lower, scratch);
+        work += tri_solve_sparse(&self.upper, scratch);
 
         if let Some(col_perm) = &self.col_perm {
             rhs.clear();
@@ -127,10 +130,11 @@ impl LUFactors {
         } else {
             std::mem::swap(rhs, &mut scratch.rhs);
         }
+        work
     }
 
     /// Solves like [`Self::solve`], but with dense triangular solves.
-    fn solve_scattered_densely(&self, rhs: &mut ScatteredVec, scratch: &mut ScratchSpace) {
+    fn solve_scattered_densely(&self, rhs: &mut ScatteredVec, scratch: &mut ScratchSpace) -> u64 {
         scratch.dense_rhs.clear();
         scratch.dense_rhs.resize(rhs.len(), 0.0);
         for &i in &rhs.nonzero {
@@ -138,8 +142,8 @@ impl LUFactors {
             scratch.dense_rhs[new_i] = rhs.values[i];
         }
 
-        tri_solve_dense(&self.lower, Triangle::Lower, &mut scratch.dense_rhs);
-        tri_solve_dense(&self.upper, Triangle::Upper, &mut scratch.dense_rhs);
+        let mut work = tri_solve_dense(&self.lower, Triangle::Lower, &mut scratch.dense_rhs);
+        work += tri_solve_dense(&self.upper, Triangle::Upper, &mut scratch.dense_rhs);
 
         rhs.clear();
         for (i, &val) in scratch.dense_rhs.iter().enumerate() {
@@ -150,6 +154,7 @@ impl LUFactors {
                 rhs.nonzero.push(orig_i);
             }
         }
+        work
     }
 
     pub fn transpose(&self) -> LUFactors {
@@ -457,25 +462,29 @@ enum Triangle {
     Upper,
 }
 
-fn tri_solve_dense(tri_mat: &TriangleMat, triangle: Triangle, rhs: &mut [f64]) {
+/// Returns the number of entries processed.
+fn tri_solve_dense(tri_mat: &TriangleMat, triangle: Triangle, rhs: &mut [f64]) -> u64 {
     assert_eq!(tri_mat.rows(), rhs.len());
+    let mut work = 0;
     match triangle {
         Triangle::Lower => {
             for col in 0..tri_mat.cols() {
-                tri_solve_process_col(tri_mat, col, rhs);
+                work += tri_solve_process_col(tri_mat, col, rhs);
             }
         }
 
         Triangle::Upper => {
             for col in (0..tri_mat.cols()).rev() {
-                tri_solve_process_col(tri_mat, col, rhs);
+                work += tri_solve_process_col(tri_mat, col, rhs);
             }
         }
     };
+    work
 }
 
 /// rhs is passed via scratch.visited, scratch.values.
-fn tri_solve_sparse(tri_mat: &TriangleMat, scratch: &mut ScratchSpace) {
+/// Returns the number of entries processed.
+fn tri_solve_sparse(tri_mat: &TriangleMat, scratch: &mut ScratchSpace) -> u64 {
     assert_eq!(tri_mat.rows(), scratch.rhs.len());
 
     // compute the non-zero elements of the result by dfs traversal
@@ -488,12 +497,15 @@ fn tri_solve_sparse(tri_mat: &TriangleMat, scratch: &mut ScratchSpace) {
 
     // solve for the non-zero values into dense workspace.
     // rev() because DFS returns vertices in reverse topological order.
+    let mut work = 0;
     for &col in scratch.mark_nonzero.visited.iter().rev() {
-        tri_solve_process_col(tri_mat, col, &mut scratch.rhs.values);
+        work += tri_solve_process_col(tri_mat, col, &mut scratch.rhs.values);
     }
+    work
 }
 
-fn tri_solve_process_col(tri_mat: &TriangleMat, col: usize, rhs: &mut [f64]) {
+/// Returns the number of entries processed.
+fn tri_solve_process_col(tri_mat: &TriangleMat, col: usize, rhs: &mut [f64]) -> u64 {
     // all other variables in this row (multiplied by their coeffs)
     // are already subtracted from rhs[col].
     let x_val = if let Some(diag) = tri_mat.diag.as_ref() {
@@ -505,11 +517,13 @@ fn tri_solve_process_col(tri_mat: &TriangleMat, col: usize, rhs: &mut [f64]) {
     rhs[col] = x_val;
     if x_val == 0.0 {
         // nothing to eliminate (frequent in the dense solves)
-        return;
+        return 1;
     }
-    for (r, &coeff) in tri_mat.nondiag.col_iter(col) {
+    let col_rows = tri_mat.nondiag.col_rows(col);
+    for (&r, &coeff) in col_rows.iter().zip(tri_mat.nondiag.col_data(col)) {
         rhs[r] -= x_val * coeff;
     }
+    1 + col_rows.len() as u64
 }
 
 #[cfg(test)]

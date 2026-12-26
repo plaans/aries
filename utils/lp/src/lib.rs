@@ -196,7 +196,7 @@ impl Lp {
 
     /// Returns solver statistics.
     pub fn solver_stats(&self) -> &Stats {
-        self.solver.as_ref().map_or(&Stats::DEFAULT, |s| &s.stats)
+        self.solver.as_ref().map_or(&Stats::DEFAULT, |s| s.stats())
     }
 }
 
@@ -255,6 +255,11 @@ pub enum Deadline {
     /// state from which a later call resumes, warm-starting from the pivots already
     /// performed.
     NumPivots(usize),
+    /// Maximum work (the `work()` of [`Lp::solver_stats`]) SINCE THE SOLVER CREATION.
+    ///
+    /// It is checked like [`Self::NumPivots`], before each pivot iteration. A pivot that starts within the limit
+    /// is finished, so a call may exceed the limit by the work of one pivot iteration.
+    Work(u64),
     /// Absolute time at which the solver should stop.
     ///
     /// See [`Self::duration`] and [`Self::duration_s`] for creating deadlines from durations.

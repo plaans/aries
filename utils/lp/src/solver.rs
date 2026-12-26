@@ -170,20 +170,39 @@ pub(crate) struct Solver {
     flipped_cols_sum: ScatteredVec,
 
     /// Statistics of the solver
-    pub stats: Stats,
+    stats: Stats,
 }
 
 #[derive(Clone, Debug)]
 pub struct Stats {
     /// Total number of pivots [`Solver::pivot`] done since the solver was created.
     pub num_pivots: usize,
+    /// Number of entries processed by the triangular solves with the LU factors since the solver was created
+    /// (see [`Self::work`]).
+    pub lu_work: u64,
+    /// Number of entries of the column and the row that each pivot updated, and of basic variables scanned for a
+    /// leaving variable by the dual simplex, since the solver was created (see [`Self::work`]).
+    pub pivot_work: u64,
 }
 
 impl Stats {
     /// The default statistics given to the solver when creating it.
     ///
     /// We need this const to be able to hand-out statistics even if no solver was created.
-    pub(crate) const DEFAULT: Stats = Stats { num_pivots: 0 };
+    pub(crate) const DEFAULT: Stats = Stats {
+        num_pivots: 0,
+        lu_work: 0,
+        pivot_work: 0,
+    };
+
+    /// Total work done since the solver was created, as a deterministic measure of its running time:
+    /// the sum of [`Self::lu_work`] and [`Self::pivot_work`].
+    ///
+    /// The rest of the work (the eta file, the factorizations, the computations of rows and the ratio tests) mostly
+    /// grows with these counts. The measure was chosen on feasibility checks (dual simplex).
+    pub fn work(&self) -> u64 {
+        self.lu_work + self.pivot_work
+    }
 }
 
 impl Default for Stats {
@@ -924,9 +943,15 @@ impl Solver {
         }
     }
 
+    /// Statistics of the solver.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
     fn time_elapsed(&self, deadline: Deadline) -> bool {
         match deadline {
-            Deadline::NumPivots(max_pivots) => self.stats.num_pivots >= max_pivots,
+            Deadline::NumPivots(max_pivots) => self.stats().num_pivots >= max_pivots,
+            Deadline::Work(max_work) => self.stats().work() >= max_work,
             Deadline::Date(deadline) => Instant::now() >= deadline,
             Deadline::None => false,
         }
@@ -1158,7 +1183,7 @@ impl Solver {
         let var = self.nb_vars[c_var];
         let orig_col = self.orig_constraints_csc.outer_view(var).unwrap();
         self.basis_solver
-            .solve(orig_col.iter())
+            .solve(orig_col.iter(), &mut self.stats.lu_work)
             .to_sparse_vec(&mut self.col_coeffs);
     }
 
@@ -1170,7 +1195,7 @@ impl Solver {
         debug_assert!(self.pending.is_none());
         self.row_coeffs_of = Some(r_constr);
         self.basis_solver
-            .solve_transp(std::iter::once((r_constr, &1.0)))
+            .solve_transp(std::iter::once((r_constr, &1.0)), &mut self.stats.lu_work)
             .to_sparse_vec(&mut self.inv_basis_row_coeffs);
 
         self.row_coeffs.clear_and_resize(self.nb_vars.len());
@@ -1353,7 +1378,8 @@ impl Solver {
         }
     }
 
-    fn choose_pivot_row_dual(&self) -> Option<(usize, f64)> {
+    fn choose_pivot_row_dual(&mut self) -> Option<(usize, f64)> {
+        self.stats.pivot_work += self.basic_var_vals.len() as u64;
         let infeasibilities = self
             .basic_var_vals
             .iter()
@@ -1630,7 +1656,9 @@ impl Solver {
                     *self.flipped_cols_sum.get_mut(r) += diff * coeff;
                 }
             }
-            let basic_vals_diff = self.basis_solver.solve(self.flipped_cols_sum.iter());
+            let basic_vals_diff = self
+                .basis_solver
+                .solve(self.flipped_cols_sum.iter(), &mut self.stats.lu_work);
             for (r, &diff) in basic_vals_diff.iter() {
                 self.basic_var_vals[r] -= diff;
             }
@@ -1656,6 +1684,10 @@ impl Solver {
 
     fn pivot(&mut self, pivot_info: &PivotInfo) -> Result<(), NumericalErrors> {
         self.stats.num_pivots += 1;
+        self.stats.pivot_work += self.col_coeffs.len() as u64;
+        if pivot_info.elem.is_some() {
+            self.stats.pivot_work += self.row_coeffs.indices().len() as u64;
+        }
         debug_assert!(self.pending.is_none());
         // The scratch buffers must hold the coefficients of this pivot's entering column
         // (and of its pivot row, for an actual basis change): they are recomputed on each
@@ -1769,7 +1801,9 @@ impl Solver {
         //
         // https://link.springer.com/content/pdf/10.1007/BF01581089.pdf
 
-        let tmp = self.basis_solver.solve_transp(self.col_coeffs.iter());
+        let tmp = self
+            .basis_solver
+            .solve_transp(self.col_coeffs.iter(), &mut self.stats.lu_work);
         // now tmp contains the v vector from the article.
 
         for &r in tmp.indices() {
@@ -1811,7 +1845,9 @@ impl Solver {
         // Computations for the dual steepest edge pivoting rule.
         // See the same reference (Forrest, Goldfarb).
 
-        let tau = self.basis_solver.solve(self.inv_basis_row_coeffs.iter());
+        let tau = self
+            .basis_solver
+            .solve(self.inv_basis_row_coeffs.iter(), &mut self.stats.lu_work);
 
         // Calculate pivot_sq_norm directly to avoid loss of precision.
         let pivot_sq_norm = self.inv_basis_row_coeffs.sq_norm();
@@ -1847,7 +1883,8 @@ impl Solver {
             self.basis_solver.reset(&self.orig_constraints_csc, &self.basic_vars)?;
         }
 
-        self.basis_solver
+        self.stats.lu_work += self
+            .basis_solver
             .lu_factors
             .solve_dense(&mut cur_vals, &mut self.basis_solver.scratch);
         self.basic_var_vals = cur_vals;
@@ -1944,7 +1981,8 @@ impl Solver {
             for (c, &var) in self.basic_vars.iter().enumerate() {
                 rhs[c] = self.orig_obj_coeffs[var];
             }
-            self.basis_solver
+            self.stats.lu_work += self
+                .basis_solver
                 .lu_factors_transp
                 .solve_dense(&mut rhs, &mut self.basis_solver.scratch);
             rhs
@@ -2006,7 +2044,9 @@ impl Solver {
             })
             .collect();
         let num_constraints = self.num_constraints();
-        let multipliers = self.basis_solver.solve_transp(basic_costs.iter().map(|(r, c)| (*r, c)));
+        let multipliers = self
+            .basis_solver
+            .solve_transp(basic_costs.iter().map(|(r, c)| (*r, c)), &mut self.stats.lu_work);
 
         let mut y = vec![0.0; num_constraints];
         for (r, &val) in multipliers.iter() {
@@ -2022,7 +2062,7 @@ impl Solver {
         self.primal_edge_sq_norms.clear();
         for &var in &self.nb_vars {
             let col = self.orig_constraints_csc.outer_view(var).unwrap();
-            let sq_norm = self.basis_solver.solve(col.iter()).sq_norm() + 1.0;
+            let sq_norm = self.basis_solver.solve(col.iter(), &mut self.stats.lu_work).sq_norm() + 1.0;
             self.primal_edge_sq_norms.push(sq_norm);
         }
     }
@@ -2097,9 +2137,10 @@ impl BasisSolver {
         Ok(())
     }
 
-    fn solve<'a>(&mut self, rhs: impl Iterator<Item = (usize, &'a f64)>) -> &ScatteredVec {
+    /// Adds the work of the triangular solves to `lu_work` (see [`Stats::lu_work`]).
+    fn solve<'a>(&mut self, rhs: impl Iterator<Item = (usize, &'a f64)>, lu_work: &mut u64) -> &ScatteredVec {
         self.rhs.set(rhs);
-        self.lu_factors.solve(&mut self.rhs, &mut self.scratch);
+        *lu_work += self.lu_factors.solve(&mut self.rhs, &mut self.scratch);
 
         // apply eta matrices (Vanderbei p.139)
         for idx in 0..self.eta_matrices.len() {
@@ -2114,7 +2155,9 @@ impl BasisSolver {
     }
 
     /// Pass right-hand side via self.rhs
-    fn solve_transp<'a>(&mut self, rhs: impl Iterator<Item = (usize, &'a f64)>) -> &ScatteredVec {
+    ///
+    /// Adds the work of the triangular solves to `lu_work` (see [`Stats::lu_work`]).
+    fn solve_transp<'a>(&mut self, rhs: impl Iterator<Item = (usize, &'a f64)>, lu_work: &mut u64) -> &ScatteredVec {
         self.rhs.set(rhs);
         // apply eta matrices in reverse (Vanderbei p.139)
         for idx in (0..self.eta_matrices.len()).rev() {
@@ -2127,7 +2170,7 @@ impl BasisSolver {
             *self.rhs.get_mut(r_leaving) -= coeff;
         }
 
-        self.lu_factors_transp.solve(&mut self.rhs, &mut self.scratch);
+        *lu_work += self.lu_factors_transp.solve(&mut self.rhs, &mut self.scratch);
         &mut self.rhs
     }
 }
@@ -2411,7 +2454,7 @@ mod tests {
         assert!(!sol.is_primal_feasible);
         assert!(!sol.obj_coeffs_inexact);
         assert!(!sol.obj_coeffs_perturbed);
-        assert_eq!(sol.stats.num_pivots, 0);
+        assert_eq!(sol.stats().num_pivots, 0);
 
         // One pivot allowed: the first row is fixed, the perturbations are applied, then
         // the budget is exhausted mid-restoration.
@@ -2419,7 +2462,7 @@ mod tests {
             sol.solve_feasibility(Deadline::NumPivots(1)).unwrap_err(),
             Error::Timeout
         );
-        assert_eq!(sol.stats.num_pivots, 1);
+        assert_eq!(sol.stats().num_pivots, 1);
         assert!(!sol.is_primal_feasible);
         assert!(sol.obj_coeffs_perturbed);
         assert!(sol.obj_coeffs_inexact);
@@ -2433,7 +2476,7 @@ mod tests {
             sol.solve_feasibility(Deadline::NumPivots(2)).unwrap_err(),
             Error::Timeout
         );
-        assert_eq!(sol.stats.num_pivots, 2);
+        assert_eq!(sol.stats().num_pivots, 2);
         assert!(!sol.is_primal_feasible);
 
         // Further calls without spare budget are no-ops (no pivot selection is run).
@@ -2441,13 +2484,13 @@ mod tests {
             sol.solve_feasibility(Deadline::NumPivots(2)).unwrap_err(),
             Error::Timeout
         );
-        assert_eq!(sol.stats.num_pivots, 2);
+        assert_eq!(sol.stats().num_pivots, 2);
 
         // One spare pivot of budget: the work detection finds nothing left to do and
         // concludes, without performing any pivot.
         sol.solve_feasibility(Deadline::NumPivots(3)).unwrap();
         assert!(sol.is_primal_feasible);
-        assert_eq!(sol.stats.num_pivots, 2);
+        assert_eq!(sol.stats().num_pivots, 2);
         // The perturbations are only removed by optimization, not by feasibility checks.
         assert!(sol.obj_coeffs_perturbed);
 
@@ -2458,5 +2501,44 @@ mod tests {
             let val = *sol.get_value(var);
             assert!((0.0..=3.0).contains(&val), "var {var} out of bounds: {val}");
         }
+    }
+
+    #[test]
+    fn feasibility_restoration_under_work_budgets() {
+        // The LP of the test above, whose restoration needs two dual pivots.
+        let mut sol = Solver::try_new_default(
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[3.0, 3.0, 3.0],
+            &[
+                (to_sparse(&[1.0, 1.0, 0.0]), ComparisonOp::Ge, 4.0),
+                (to_sparse(&[0.0, 0.0, 1.0]), ComparisonOp::Ge, 2.0),
+            ],
+        )
+        .unwrap();
+        let start = sol.stats().work();
+
+        // No work allowed: the restoration times out without doing any.
+        assert_eq!(
+            sol.solve_feasibility(Deadline::Work(start)).unwrap_err(),
+            Error::Timeout
+        );
+        assert_eq!(sol.stats().work(), start);
+        assert_eq!(sol.stats().num_pivots, 0);
+
+        // One unit of work allowed: the first pivot iteration starts within the limit and is finished.
+        assert_eq!(
+            sol.solve_feasibility(Deadline::Work(start + 1)).unwrap_err(),
+            Error::Timeout
+        );
+        assert_eq!(sol.stats().num_pivots, 1);
+        let after_one = sol.stats().work();
+        assert!(after_one > start + 1);
+
+        // Enough work allowed: the restoration resumes and concludes.
+        sol.solve_feasibility(Deadline::Work(u64::MAX)).unwrap();
+        assert!(sol.is_primal_feasible);
+        assert_eq!(sol.stats().num_pivots, 2);
+        assert!(sol.stats().work() > after_one);
     }
 }

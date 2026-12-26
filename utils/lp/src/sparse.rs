@@ -30,6 +30,10 @@ impl SparseVec {
         self.indices.iter().copied().zip(&self.values)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.indices.len()
+    }
+
     pub(crate) fn sq_norm(&self) -> f64 {
         self.values.iter().map(|&v| v * v).sum()
     }
