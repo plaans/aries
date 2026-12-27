@@ -1150,6 +1150,37 @@ mod tests {
         assert!(expl.literals().contains(&c), "{:?}", expl.literals());
     }
 
+    /// A trigger whose bound the conflict does not need is left out of the explanation:
+    /// with `b` at its unconditional bound 3 instead of 2, `a + b >= 5` still fails since `a <= 0`.
+    #[test]
+    fn test_trigger_covered_by_slack_is_left_out() {
+        let mut d = Domains::new();
+        let p = d.new_var(0, 1);
+        let q = d.new_var(0, 1);
+
+        let mut lp = Lp::default();
+        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        let aux_a: LpVar = lp.create_auxiliary_variable(0, 10);
+        let aux_b: LpVar = lp.create_auxiliary_variable(0, 3);
+        lp.enable();
+        // `-a - b + 5 <= 0`
+        lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 5, Lit::TRUE, &d);
+
+        lp.add_bound_update_trigger(p.leq(0).into(), BoundRestriction::leq(aux_a, 0), &d);
+        lp.add_bound_update_trigger(q.leq(0).into(), BoundRestriction::leq(aux_b, 2), &d);
+
+        d.save_state();
+        lp.save_state();
+        d.set(p.leq(0), Cause::Decision).unwrap();
+        d.set(q.leq(0), Cause::Decision).unwrap();
+
+        let Err(Contradiction::Explanation(expl)) = lp.propagate(&mut d) else {
+            panic!("`a <= 0` and `b <= 2` contradict `a + b >= 5`");
+        };
+        assert!(expl.literals().contains(&p.leq(0)), "{:?}", expl.literals());
+        assert!(!expl.literals().contains(&q.leq(0)), "{:?}", expl.literals());
+    }
+
     /// Several bound updates may target the same LP variable, from triggers and from the CP solver's
     /// synchronization alike. Each restricting update is trailed with the previous value and
     /// justification of the bound, so backtracking must restore the exact prior state.

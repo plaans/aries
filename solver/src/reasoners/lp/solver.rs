@@ -73,6 +73,9 @@ pub struct Solver {
     pub(super) lp: Lp,
     /// The initial bounds with which each variable was added (by [`Variable::idx`]).
     pub init_bounds: Vec<(LongCst, LongCst)>,
+    /// The bounds that hold unconditionally (at the root): the initial ones,
+    /// or tighter ones from bound constraints whose trigger holds at the root (by [`Variable::idx`]).
+    pub(super) unconditional_bounds: Vec<(LongCst, LongCst)>,
     /// The current bounds of the variables, with their justifications (by [`Variable::idx`]).
     pub(super) bounds: Vec<IntBounds>,
     /// The constraints of the LP, with integer coefficients.
@@ -102,6 +105,7 @@ impl Solver {
         Solver {
             lp,
             init_bounds: Vec::new(),
+            unconditional_bounds: Vec::new(),
             bounds: Vec::new(),
             constraints: Vec::new(),
             is_explanation_refined,
@@ -132,6 +136,7 @@ impl Solver {
         debug_assert_eq!(var.idx(), self.bounds.len());
 
         self.init_bounds.push((lb, ub));
+        self.unconditional_bounds.push((lb, ub));
         self.bounds.push(IntBounds {
             lower: lb,
             upper: ub,
@@ -197,6 +202,11 @@ impl Solver {
             Bound::Upper => c.val < self.bounds[c.var.idx()].upper,
         };
         if restricts {
+            let unconditional = &mut self.unconditional_bounds[c.var.idx()];
+            match c.bound {
+                Bound::Lower => unconditional.0 = unconditional.0.max(c.val),
+                Bound::Upper => unconditional.1 = unconditional.1.min(c.val),
+            }
             self.set_bound(c.var, c.bound, c.val, BoundJustification::Unconditional)?;
         }
         Ok(restricts)
@@ -356,6 +366,8 @@ impl Solver {
     ///   This takes a bit more time, but results in a more general clause.
     /// - A bound from a bound constraint is justified by the literals of its trigger.
     ///   This is how the LP variables without a CP variable (auxiliary and reification variables) contribute to the explanation.
+    ///   When refined, a trigger is left out if the minimum stays above 0 with its variable at its unconditional bound,
+    ///   the triggers that raise the minimum least being left out first.
     ///
     /// Unconditional bounds (initial, or from a trigger that holds at the root) do not need to participate in the explanation.
     fn explain_leq(
@@ -394,6 +406,9 @@ impl Solver {
         let mut ub = 1;
 
         let mut culprits = BinaryHeap::new();
+        // The terms whose bound was pushed by a trigger, with how much that bound raises the sum above the term's value
+        // at its unconditional bound: their triggers are added once the slack is known (see below).
+        let mut triggered = Vec::new();
 
         // The terms are treated depending on how their minimizing bound was established, as recorded in its justification.
         for (idx, coef, bound, justification) in terms {
@@ -422,18 +437,39 @@ impl Solver {
                         ub -= (elem_var_lb as i128).saturating_mul(sum_elem.factor);
                     }
                 }
-                // The bound either:
-                //  - holds unconditionally (initial bound of the variable, or condition of a trigger entailed at the root), or
-                //  - was pushed by a bound-update trigger: the literals recorded with it are the only justification of its value.
-                _ => {
-                    justification.push_to(&mut explanation, bc_store);
-                    // the contribution of the bound to the sum is fully determined, it cancels from the UB
+                // The bound was pushed by a bound-update trigger: the literals recorded with it are the only justification
+                // of its value. Its contribution to the sum cancels from the UB.
+                BoundJustification::Trigger(_) => {
+                    ub -= (bound as i128).saturating_mul(coef);
+                    let (lower, upper) = self.unconditional_bounds[idx];
+                    let unconditional = if coef > 0 { lower } else { upper };
+                    let raise = (bound as i128)
+                        .saturating_sub(unconditional as i128)
+                        .saturating_mul(coef);
+                    triggered.push((raise, justification));
+                }
+                // The bound holds unconditionally (initial bound of the variable, or condition of a trigger entailed at
+                // the root): it needs no literal, and its contribution to the sum cancels from the UB.
+                BoundJustification::Unconditional => {
                     ub -= (bound as i128).saturating_mul(coef);
                 }
             }
         }
 
         let sum_lb = |culps: &BinaryHeap<LbBoundEvent>| -> i128 { culps.iter().map(|e| e.lb()).sum() };
+
+        // The slack over the budget first lets the triggers that raise the sum least be left out:
+        // their term then takes its unconditional bound, which always holds.
+        let mut slack = sum_lb(&culprits) - ub;
+        triggered.sort_unstable_by_key(|&(raise, _)| raise);
+        for (raise, justification) in triggered {
+            if raise <= slack {
+                slack -= raise;
+                ub += raise;
+            } else {
+                justification.push_to(&mut explanation, bc_store);
+            }
+        }
 
         let mut culprits_lb = sum_lb(&culprits);
         while let Some(elem_event) = culprits.pop() {
