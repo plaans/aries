@@ -900,6 +900,7 @@ mod tests {
         seed: u64,
     ) -> (Lp, Domains) {
         let mut lp_reasoner = Lp::default();
+        lp_reasoner.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         lp_reasoner.activate();
 
         let mut d = Domains::new();
@@ -971,6 +972,7 @@ mod tests {
             // get a copy of the domain on which to apply all decisions
             let mut d = d.clone();
             d.save_state();
+            lp.save_state();
 
             // apply all decisions (note: some may be ignored because they are no-op or contradictions)
             // println!("Decisions: ");
@@ -1018,6 +1020,17 @@ mod tests {
         for seed in 0..n {
             println!("seed: {seed}");
             let (mut lp, d) = gen_filled_lp_domain(30, 30, -100, 100, 0.1, seed);
+            test_explanations(&d, &mut lp);
+        }
+    }
+
+    #[test]
+    fn test_propagate_random_unrefined() {
+        let n = 100;
+        for seed in 0..n {
+            println!("seed: {seed}");
+            let (mut lp, d) = gen_filled_lp_domain(30, 30, -100, 100, 0.1, seed);
+            lp.deactivate_refined_explanation();
             test_explanations(&d, &mut lp);
         }
     }
