@@ -65,6 +65,12 @@ pub trait Theory: Backtrack + Send + 'static {
     fn print_stats(&self);
 
     fn clone_box(&self) -> Box<dyn Theory>;
+
+    /// If true, the solver only calls [`Self::propagate`] at quiescence
+    /// (i.e. only when the reasoners called before it cannot infer anything more).
+    fn propagate_at_quiescence_only(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]

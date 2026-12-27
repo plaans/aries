@@ -1100,6 +1100,12 @@ impl<Lbl: Label> Solver<Lbl> {
             );
             // propagate all theories
             for &i in self.reasoners.writers() {
+                // quiescence is when nothing new has been inferred by the previous reasoners
+                if self.reasoners.reasoner(i).propagate_at_quiescence_only()
+                    && self.model.state.num_events() != num_events_at_start
+                {
+                    continue;
+                }
                 let trail_size = self.model.state.trail().len() as u64;
                 let theory_propagation_start = StartCycleCount::now();
                 self.stats[i].propagation_loops += 1;
