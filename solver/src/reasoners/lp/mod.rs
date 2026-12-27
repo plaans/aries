@@ -92,18 +92,13 @@ pub struct LpOptions {
     /// The default value is controlled by [`LP_PIVOTS_PER_DECISION`].
     /// The best value is very problem-dependent and the default is typically very small (~0.1).
     pub pivots_per_decision: f64,
-    /// If true, the anti-degeneracy perturbations of the simplex adapt during long feasibility checks:
-    /// once a check has made [`Self::adaptive_perturbations_after_pivots`] dual pivots, they grow tenfold
-    /// (until 1000 times their base size) after each window of 100 dual pivots of which 30% or more were degenerate
+    /// If set, the anti-degeneracy perturbations of the simplex adapt during long feasibility checks:
+    /// once a check has made that many dual pivots, they grow when its pivots are often degenerate
     /// (see [`aries_lp::SimplexOptions::adaptive_perturbations_after`]).
     /// The idea is to speed up the long checks of large LPs, whose dual pivots are often degenerate (e.g. at the root level).
     ///
-    /// The default value is controlled by [`LP_ADAPTIVE_PERTURB`].
-    pub adaptive_perturbations: bool,
-    /// See [`Self::adaptive_perturbations`].
-    ///
-    /// The default value is controlled by [`LP_ADAPTIVE_AFTER_PIVOTS`].
-    pub adaptive_perturbations_after_pivots: u64,
+    /// The default value is controlled by [`LP_ADAPTIVE_PERTURB_AFTER`].
+    pub adaptive_perturbations_after: Option<u64>,
     /// If positive, the simplex is limited by a work credit instead of the pivots: the credit grows by this much
     /// work (see [`aries_lp::Deadline::Work`]) for each bound update in the solver, and the checks spend it.
     /// Unused credit is kept for later checks, up to [`Self::max_work_credit`].
@@ -132,8 +127,7 @@ impl Default for LpOptions {
             enabled: LP_ENABLE.get(),
             is_explanation_refined: true,
             pivots_per_decision: LP_PIVOTS_PER_DECISION.get(),
-            adaptive_perturbations: LP_ADAPTIVE_PERTURB.get(),
-            adaptive_perturbations_after_pivots: LP_ADAPTIVE_AFTER_PIVOTS.get(),
+            adaptive_perturbations_after: u64::try_from(LP_ADAPTIVE_PERTURB_AFTER.get()).ok(),
             work_credit_per_update: LP_WORK_CREDIT_PER_UPDATE.get(),
             max_work_credit: LP_MAX_WORK_CREDIT.get(),
             learned_rows: LP_LEARNED_ROWS.get(),
@@ -154,11 +148,9 @@ pub static LP_PIVOTS_PER_DECISION: EnvParam<f64> = EnvParam::new("ARIES_LP_PIVOT
 /// Number of initially allowed pivots, before any decision is taken.
 pub static LP_INITIALLY_ALLOWED_PIVOTS: EnvParam<f64> = EnvParam::new("ARIES_LP_INITIALLY_ALLOWED_PIVOTS", "0");
 
-/// Whether the simplex's perturbations adapt during long feasibility checks (see [`LpOptions::adaptive_perturbations`]).
-pub static LP_ADAPTIVE_PERTURB: EnvParam<bool> = EnvParam::new("ARIES_LP_ADAPTIVE_PERTURB", "false");
-
-/// After how many dual pivots of a check the perturbations adapt (see [`LpOptions::adaptive_perturbations`]).
-pub static LP_ADAPTIVE_AFTER_PIVOTS: EnvParam<u64> = EnvParam::new("ARIES_LP_ADAPTIVE_AFTER_PIVOTS", "500");
+/// After how many dual pivots of a check the simplex's perturbations adapt
+/// (see [`LpOptions::adaptive_perturbations_after`]); a negative value disables it.
+pub static LP_ADAPTIVE_PERTURB_AFTER: EnvParam<i64> = EnvParam::new("ARIES_LP_ADAPTIVE_PERTURB_AFTER", "-1");
 
 /// Work credit of the simplex per bound update in the solver (see [`LpOptions::work_credit_per_update`]); 0 disables it.
 pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WORK_CREDIT_PER_UPDATE", "0");
@@ -357,8 +349,7 @@ impl Lp {
                 options.is_explanation_refined,
                 SimplexOptions {
                     crash_basis: true,
-                    adaptive_perturbations_after: (options.adaptive_perturbations)
-                        .then_some(options.adaptive_perturbations_after_pivots),
+                    adaptive_perturbations_after: options.adaptive_perturbations_after,
                 },
             ),
 

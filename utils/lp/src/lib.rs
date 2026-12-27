@@ -28,8 +28,9 @@ pub struct SimplexOptions {
     /// It makes the checks of LPs with many such rows much faster.
     pub crash_basis: bool,
     /// If set, the anti-degeneracy perturbations of a feasibility check adapt once it has made that many dual pivots:
-    /// after each window of 100 dual pivots of which 30% or more were degenerate, they grow tenfold,
-    /// until 1000 times their base size.
+    /// after each window of `ADAPT_WINDOW` dual pivots of which `ADAPT_MIN_DEGENERATE` or more were degenerate,
+    /// they grow by a factor `ADAPT_GROWTH`, until `ADAPT_MAX_SCALE` times their base size
+    /// (constants of the `solver` module).
     pub adaptive_perturbations_after: Option<u64>,
 }
 
