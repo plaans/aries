@@ -68,22 +68,15 @@ use crate::{
 
 /// Contains all the options available for the Lp reasoner
 ///
-/// It can be passed when creating the reasoner or modified through following methods:
-/// [`Lp::activate`], [`Lp::deactivate`], [`Lp::deactivate_propagation`], [`Lp::activate_refined_explanation`] and [`Lp::deactivate_refined_explanation`]
+/// They are passed when creating the reasoner; [`Lp::enable`] and [`Lp::disable`] change `enabled` afterwards.
 #[derive(Debug, Clone, Copy)]
 pub struct LpOptions {
-    /// Used to activate/deactivate the propagation of the reasoner
+    /// Used to enable/disable the reasoner (constraints registration and propagation)
     ///
-    /// Can be controlled with the following methods: [`Lp::activate`], [`Lp::deactivate`] and [`Lp::deactivate_propagation`]
-    pub propagation_active: bool,
-    /// Used to enable/disable the reasoner
-    ///
-    /// Can be controlled trough the following environment variable: ARIES_LP_ENABLE
-    /// or after the creation with [`Lp::activate`] and [`Lp::deactivate`]
-    pub enable: bool,
-    /// If true, refined explanation are used with minimization based on [`crate::reasoners::cp::linear`]
-    ///
-    ///Can be controlled with the following methods: [`Lp::activate_refined_explanation`], [`Lp::deactivate_refined_explanation`]
+    /// Can be controlled through the environment variable `ARIES_LP_ENABLE`
+    /// or after the creation with [`Lp::enable`] and [`Lp::disable`]
+    pub enabled: bool,
+    /// If true, explanations are refined: minimized as in [`crate::reasoners::cp::linear`]
     pub is_explanation_refined: bool,
     /// Number of pivots allowed for each decision.
     ///
@@ -118,8 +111,7 @@ pub struct LpOptions {
 impl Default for LpOptions {
     fn default() -> Self {
         Self {
-            propagation_active: true,
-            enable: LP_ENABLE.get(),
+            enabled: LP_ENABLE.get(),
             is_explanation_refined: true,
             pivots_per_decision: LP_PIVOTS_PER_DECISION.get(),
             adaptive_perturbations: LP_ADAPTIVE_PERTURB.get(),
@@ -268,8 +260,8 @@ enum Signed<T> {
 ///
 /// It encapsulates all the necessary information to run the LP solver on the posted constraints.
 ///
-/// The propagation can be dynamically activated / deactivated through the following methods: [`Lp::activate()`] and [`Lp::deactivate()`].
-/// This can be useful to avoid an overhead of the lp reasoner over the others if its not relevant.
+/// The reasoner can be dynamically enabled / disabled through the following methods: [`Lp::enable()`] and [`Lp::disable()`].
+/// This can be useful to avoid an overhead of the LP reasoner over the others if it's not relevant.
 #[derive(Clone)]
 pub struct Lp {
     id: ReasonerId,
@@ -353,37 +345,16 @@ impl Lp {
             unfinished_check: false,
         }
     }
-    /// Activate propagation and constraints registration of the LP
+    /// Enables propagation and constraints registration of the LP
     ///
-    /// All constraints registered before the activation of the LP will be ignored
-    pub fn activate(&mut self) {
-        self.options.propagation_active = true;
-        self.options.enable = true;
+    /// All constraints registered before the LP is enabled will be ignored
+    pub fn enable(&mut self) {
+        self.options.enabled = true;
     }
 
-    /// Deactivate propagation and constraints registration of the LP
-    pub fn deactivate(&mut self) {
-        self.options.propagation_active = false;
-        self.options.enable = false;
-    }
-
-    /// Deactivate propagation of the LP, new constraints and variables will still be registered and used when reactivated
-    pub fn deactivate_propagation(&mut self) {
-        self.options.propagation_active = false;
-    }
-
-    /// Activate refined explanation using minimization based on [`crate::reasoners::cp::linear`]
-    ///
-    /// Explanations will be smaller in general therefore more useful but take more time to compute
-    pub fn activate_refined_explanation(&mut self) {
-        self.options.is_explanation_refined = true;
-        self.solver.is_explanation_refined = true;
-    }
-
-    /// Deactivate refined explanation
-    pub fn deactivate_refined_explanation(&mut self) {
-        self.options.is_explanation_refined = false;
-        self.solver.is_explanation_refined = false;
+    /// Disables propagation and constraints registration of the LP
+    pub fn disable(&mut self) {
+        self.options.enabled = false;
     }
 
     /// Creates a new variable in the LP that directly mirrors the given CP variable.
@@ -495,7 +466,7 @@ impl Lp {
         doms: &Domains,
     ) {
         let sum_terms = sum_terms.into();
-        if !self.options.enable {
+        if !self.options.enabled {
             return;
         }
 
@@ -703,7 +674,7 @@ impl Theory for Lp {
     }
 
     fn propagate(&mut self, cp_doms: &mut Domains) -> Result<(), Contradiction> {
-        if !self.options.propagation_active || !self.options.enable {
+        if !self.options.enabled {
             return Ok(());
         }
 
@@ -805,7 +776,7 @@ impl Theory for Lp {
     }
 
     fn print_stats(&self) {
-        if self.options.enable {
+        if self.options.enabled {
             println!("# propagations: {}", self.stats.num_propagate);
             println!("# contradictions: {}", self.stats.num_contradictions);
             println!("# constraints: {}", self.stats.num_constraints);
@@ -901,7 +872,7 @@ mod tests {
     ) -> (Lp, Domains) {
         let mut lp_reasoner = Lp::default();
         lp_reasoner.total_allowed_pivots = f64::INFINITY; // unlimited propagation
-        lp_reasoner.activate();
+        lp_reasoner.enable();
 
         let mut d = Domains::new();
 
@@ -1030,7 +1001,7 @@ mod tests {
         for seed in 0..n {
             println!("seed: {seed}");
             let (mut lp, d) = gen_filled_lp_domain(30, 30, -100, 100, 0.1, seed);
-            lp.deactivate_refined_explanation();
+            lp.solver.is_explanation_refined = false;
             test_explanations(&d, &mut lp);
         }
     }
@@ -1129,7 +1100,7 @@ mod tests {
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
         // `-a - b + 1 <= 0`
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
 
@@ -1161,7 +1132,7 @@ mod tests {
 
         let mut lp = Lp::default();
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
-        lp.activate();
+        lp.enable();
 
         let lp_x = lp.bind_cp_var(x, &d);
         // s = 97 * x, with s <= 87 when `a`
@@ -1192,7 +1163,7 @@ mod tests {
         let b = d.new_var(-1, 1).geq(0);
 
         let mut lp = Lp::default();
-        lp.activate();
+        lp.enable();
         let lp_x = lp.bind_cp_var(x, &d);
 
         // two triggers restricting the same upper bound
@@ -1248,7 +1219,7 @@ mod tests {
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
         // `-a - b + 1 <= 0`
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
 
@@ -1283,7 +1254,7 @@ mod tests {
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
         // `-a - b + 1 <= 0`
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
 
@@ -1327,7 +1298,7 @@ mod tests {
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
         // `-a - b + 1 <= 0`, applied from the pending list at the root
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
         lp.add_bound_update_trigger(Lit::TRUE.into(), BoundRestriction::leq(aux_a, 0), &d);
@@ -1375,7 +1346,7 @@ mod tests {
         lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
         // `-a - b + 1 <= 0`
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
 
@@ -1407,7 +1378,7 @@ mod tests {
         let mut d = Domains::new();
         let mut lp = Lp::default();
         let aux_a = lp.create_auxiliary_variable(0, 1);
-        lp.activate();
+        lp.enable();
 
         d.save_state();
         lp.save_state();
