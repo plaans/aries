@@ -39,6 +39,7 @@ the CP solver will close with limited time lost on the LP solver.
 
 mod explanation_utils;
 mod solver;
+mod store;
 mod sum;
 
 pub use sum::LpSum;
@@ -49,16 +50,15 @@ use aries_env_param::EnvParam;
 #[allow(unused_imports)]
 use itertools::Itertools;
 use solver::{BoundJustification, Solver};
+use store::BoundConstraintsStore;
 
 use crate::prelude::*;
 use aries_lp::prelude::*;
 
 use crate::{
     backtrack::{Backtrack, DecLvl, DecisionLevelTracker, ObsTrailCursor, Trail},
-    collections::ref_store::RefVec,
     core::{
         IntCst, Lit, LongCst, Var, cst_int_to_long,
-        literals::Watches,
         state::{Domains, DomainsSnapshot, Event, Explanation, InferenceCause},
     },
     lang::linear::LinSum,
@@ -196,8 +196,6 @@ impl From<BoundConstraintId> for usize {
     }
 }
 
-type BoundConstraintsStore = RefVec<BoundConstraintId, (Conjunction, BoundRestriction)>;
-
 /// A change of a bound of an LP variable, with what is needed to undo it on backtrack
 /// (notably the old value and justification, which then overwrite the current ones).
 #[derive(Clone)]
@@ -277,15 +275,8 @@ pub struct Lp {
     id: ReasonerId,
     /// Encapsulates the aries-lp solver, with an exact integer copy of its constraints and bounds (to validate its certificates)
     solver: Solver,
-    /// The bound constraints: each one has a trigger (a conjunction of CP literals) and a bound restriction,
-    /// which is applied to the LP as soon as all the literals of the trigger are entailed.
+    /// The bound constraints, with the watches on their triggers.
     bound_constrs: BoundConstraintsStore,
-    /// Indices in `bound_constrs` of the constraints whose cause was already entailed when
-    /// they were registered, and that are thus waiting to be applied at the next propagation.
-    pending_bound_constrs: Vec<BoundConstraintId>,
-    /// Decision level at which the pending constraints were last applied. No watch can trigger them
-    /// again, so backtracking below it makes them all pending anew.
-    pending_bound_constrs_applied_at: Option<DecLvl>,
     /// Associates linear sums with their reification variable in the LP.
     /// The sums are normalized: their terms are sorted, and those sharing a variable are merged.
     ///
@@ -293,8 +284,6 @@ pub struct Lp {
     reifications: HashMap<LpSum, Variable>,
     /// The events of the CP solver not read yet.
     cp_events: ObsTrailCursor<Event>,
-    /// The watcher corresponds to an index in `bound_constrs_lit_vec`
-    watches: Watches<BoundConstraintId>,
     /// History of changes made to the LP with all information necessary to undo them.
     ///
     /// It may have fewer saved levels than the CP solver, as the LP typically lags behind it due to its bounded computational effort.
@@ -348,13 +337,10 @@ impl Lp {
             ),
 
             bound_constrs: Default::default(),
-            pending_bound_constrs: Vec::new(),
-            pending_bound_constrs_applied_at: None,
 
             reifications: HashMap::new(),
 
             cp_events: ObsTrailCursor::new(),
-            watches: Default::default(),
             trail: Default::default(),
             cp_decision_level: DecisionLevelTracker::new(),
 
@@ -552,37 +538,13 @@ impl Lp {
     ) {
         // use domains that mirror the state at the LP level.
         let domains = DomainsSnapshot::up_to(domains, self.lp_level());
-
-        let id = self.bound_constrs.next_key();
-
-        // check if the trigger is already entailed and in which case, enqueue for immediate propagation.
-        // This is necessary because watches would only trigger for future events.
-        let entailed = trigger.iter().all(|l| domains.entails(l));
-        if entailed {
-            self.pending_bound_constrs.push(id);
-        }
-        if !entailed || self.current_decision_level() != DecLvl::ROOT {
-            // unless we are at ROOT AND the trigger is entailed, we place watches to check the trigger whenever one of its literals becomes true
-            //
-            // Note: if this becomes performance critical, we could use a single watch, always placed on an undecided literal
-            // but this would complicate the implementation and is unlikely to be useful in practice,
-            // as the vast majority of cases should involve only one/two literals in the conjunction.
-            for l in &trigger {
-                self.watches.add_watch(id, l);
-            }
-        }
-        let actual_id = self.bound_constrs.push((trigger, bound_update));
-        debug_assert!(id == actual_id);
+        let at_root = self.cp_level() == DecLvl::ROOT;
+        self.bound_constrs.add(trigger, bound_update, &domains, at_root);
     }
 
     /// Applies the bound constraints whose cause was already entailed when they were registered.
     fn apply_pending_bound_constrs(&mut self, domains: &DomainsSnapshot) -> Result<(), Contradiction> {
-        if !self.pending_bound_constrs.is_empty() {
-            debug_assert!(self.pending_bound_constrs_applied_at.is_none());
-            self.pending_bound_constrs_applied_at = Some(self.current_decision_level());
-        }
-
-        while let Some(index) = self.pending_bound_constrs.pop() {
+        while let Some(index) = self.bound_constrs.pop_pending() {
             let (cause, bound_constr) = &self.bound_constrs[index];
 
             let entailed = cause.iter().all(|l| domains.entails(l));
@@ -601,10 +563,46 @@ impl Lp {
                 self.solver
                     .set_bound_restrict(bound_constr, BoundJustification::Trigger(index), &mut self.trail)
             };
+            // (a permanent bound is recorded too: a backtrack can overwrite it, when it restores an older value of the bound)
+            self.bound_constrs.record_applied_pending(index, self.lp_level());
 
             if let Err(infeasible) = res {
                 self.explain_infeasibility(&infeasible, domains)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Applies the bound constraints whose trigger was completed by the newly inferred `lit`.
+    fn apply_triggered_bound_constrs(&mut self, lit: Lit, lp_doms: &DomainsSnapshot) -> Result<(), Contradiction> {
+        let res = self.bound_constrs.triggered_by(lit, lp_doms).try_for_each(|id| {
+            let bound_constr = &self.bound_constrs[id].1;
+            self.solver
+                .set_bound_restrict(bound_constr, BoundJustification::Trigger(id), &mut self.trail)
+                .map(|_| ())
+        });
+        // (the loop stops at the first infeasibility, which is always a contradiction: a bound can only be incompatible with the opposite one)
+        if let Err(infeasible) = res {
+            self.explain_infeasibility(&infeasible, lp_doms)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the bound set by an event of the CP solver to the LP variable that mirrors its variable (if there is one).
+    fn apply_mirrored_var_bound(&mut self, event: &Event, lp_doms: &DomainsSnapshot) -> Result<(), Contradiction> {
+        let Some(&lp_var) = self.solver.cp_to_lp.get(event.affected_bound.variable()) else {
+            return Ok(());
+        };
+        // the bound holds because this very literal was inferred in the CP solver
+        let justification = BoundJustification::CpModel(event.new_literal());
+        // if we have is_plus, the constraint is of the form x <= b therefore it's an upper bound
+        let bound = if event.affected_bound.is_plus() {
+            BoundRestriction::leq(lp_var, cst_int_to_long(event.new_upper_bound))
+        } else {
+            BoundRestriction::geq(lp_var, cst_int_to_long(-event.new_upper_bound))
+        };
+        if let Err(infeasible) = self.solver.set_bound_restrict(&bound, justification, &mut self.trail) {
+            self.explain_infeasibility(&infeasible, lp_doms)?;
         }
         Ok(())
     }
@@ -746,47 +744,10 @@ impl Theory for Lp {
                 let lit = event.new_literal();
                 debug_assert!(cp_doms.entailing_level(lit) <= self.lp_level());
 
-                // We first set the bounds associated with the active lit triggered by the newly inferred lit
-                let watchers: Vec<BoundConstraintId> = self.watches.watches_on(lit).collect(); // TODO: remove allocation
-                for watcher in watchers {
-                    let (cause, bound_constr) = &self.bound_constrs[watcher];
-
-                    // the fact that we got triggered means at least one literal became true.
-                    // If they are all true we can proceed to enforce the bound
-                    let entailed = cause.iter().all(|l| lp_doms.entails(l));
-                    if !entailed {
-                        continue;
-                    }
-
-                    if let Err(infeasible) = self.solver.set_bound_restrict(
-                        bound_constr,
-                        BoundJustification::Trigger(watcher),
-                        &mut self.trail,
-                    ) {
-                        self.explain_infeasibility(&infeasible, &lp_doms)?;
-                    }
-                }
-
-                let var = event.affected_bound.variable();
-
-                // We update the bound of the corresponding variable of the lit in the LP (if there is one)
-                if let Some(&x_var) = self.solver.cp_to_lp.get(var) {
-                    // the bound holds because this very literal was inferred in the CP solver
-                    let justification = BoundJustification::CpModel(lit);
-                    let res =
-                    // if we have is_plus, the constraint is of the form x <= b therefore it's an upper bound
-                    if event.affected_bound.is_plus() {
-                        self.solver
-                            .set_bound_restrict(&BoundRestriction::leq(x_var, cst_int_to_long(event.new_upper_bound)), justification, &mut self.trail)
-                    } else {
-                        self.solver
-                            .set_bound_restrict(&BoundRestriction::geq(x_var, cst_int_to_long(-event.new_upper_bound)), justification, &mut self.trail)
-                    };
-
-                    if let Err(infeasible) = res {
-                        self.explain_infeasibility(&infeasible, &lp_doms)?;
-                    }
-                }
+                // We first set the bounds of the constraints whose trigger was completed by the newly inferred lit,
+                // then the bound of the corresponding variable of the lit in the LP (if there is one)
+                self.apply_triggered_bound_constrs(lit, &lp_doms)?;
+                self.apply_mirrored_var_bound(&event, &lp_doms)?;
             }
 
             if self.lp_level() < check_level {
@@ -899,16 +860,7 @@ impl Backtrack for Lp {
                 );
             });
 
-            if self
-                .pending_bound_constrs_applied_at
-                .is_some_and(|lvl| lvl > self.lp_level())
-            {
-                // We backtracked below the level the pending constraints were applied at, so their bounds are undone while their causes may still be entailed.
-                // We reset them all as pending again.
-                self.pending_bound_constrs.clear();
-                self.pending_bound_constrs.extend(self.bound_constrs.keys());
-                self.pending_bound_constrs_applied_at = None;
-            }
+            self.bound_constrs.backtrack_to(self.lp_level());
             debug_assert_eq!(self.cp_level(), self.lp_level());
             // an unfinished check at the undone level is dropped
             self.unfinished_check = false;
@@ -1352,6 +1304,52 @@ mod tests {
         assert!(
             lp.propagate(&mut d).is_err(),
             "`p <= 0` and `q <= 0` still hold at this level, so both columns are still bound to 0"
+        );
+    }
+
+    /// Same as above, for a bound constraint registered after others were already applied from the pending list.
+    #[test]
+    fn test_late_pending_constraint_is_repushed_after_backtrack() {
+        let mut d = Domains::new();
+        let p = d.new_var(0, 1);
+        let unrelated = d.new_var(0, 1);
+
+        let mut lp = Lp::default();
+        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
+        let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
+        lp.activate();
+        // `-a - b + 1 <= 0`, applied from the pending list at the root
+        lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
+        lp.add_bound_update_trigger(Lit::TRUE.into(), BoundRestriction::leq(aux_a, 0), &d);
+        assert!(lp.propagate(&mut d).is_ok());
+
+        // level 1: the cause of the second bound constraint becomes entailed here
+        d.save_state();
+        lp.save_state();
+        d.set(p.leq(0), Cause::Decision).unwrap();
+        assert!(lp.propagate(&mut d).is_ok());
+
+        // level 2
+        d.save_state();
+        lp.save_state();
+        d.set(unrelated.leq(0), Cause::Decision).unwrap();
+        assert!(lp.propagate(&mut d).is_ok());
+
+        // level 3: the second bound constraint is registered, and applied from the pending list at LP level 2
+        d.save_state();
+        lp.save_state();
+        lp.add_bound_update_trigger(p.leq(0).into(), BoundRestriction::leq(aux_b, 0), &d);
+        assert!(lp.propagate(&mut d).is_err());
+
+        // back to level 1
+        lp.restore_last();
+        d.restore_last();
+        lp.restore_last();
+        d.restore_last();
+        assert!(
+            lp.propagate(&mut d).is_err(),
+            "`p <= 0` still holds at this level, so the column of `b` is still bound to 0"
         );
     }
 
