@@ -264,7 +264,6 @@ enum Signed<T> {
 /// This can be useful to avoid an overhead of the LP reasoner over the others if it's not relevant.
 #[derive(Clone)]
 pub struct Lp {
-    id: ReasonerId,
     /// Encapsulates the aries-lp solver, with an exact integer copy of its constraints and bounds (to validate its certificates)
     solver: Solver,
     /// The bound constraints, with the watches on their triggers.
@@ -317,7 +316,6 @@ impl Default for Lp {
 impl Lp {
     pub fn new(options: LpOptions) -> Self {
         Self {
-            id: ReasonerId::Cp,
             // (the crash basis suits the LP's rows, most of which reify a sum with a variable of their own)
             solver: Solver::new(
                 options.is_explanation_refined,
@@ -670,7 +668,7 @@ impl Lp {
 
 impl Theory for Lp {
     fn identity(&self) -> ReasonerId {
-        self.id
+        ReasonerId::Lp
     }
 
     fn propagate(&mut self, cp_doms: &mut Domains) -> Result<(), Contradiction> {
