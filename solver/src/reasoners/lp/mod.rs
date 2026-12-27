@@ -391,14 +391,15 @@ impl Lp {
     /// Any bound change to the CP variable will be reflected in the LP.
     /// If the CP variable is already bound to an LP variable, this one is returned (no new LP variable is created in this case).
     pub fn bind_cp_var(&mut self, cp_var: Var, doms: &Domains) -> LpVar {
-        debug_assert_eq!(
-            doms.current_decision_level(),
-            DecLvl::ROOT,
-            "the variable bounds may have evolved since root"
-        );
         if let Some(lp_var) = self.solver.cp_to_lp.get(cp_var) {
             *lp_var
         } else {
+            // the initial bounds of the LP variable must hold unconditionally
+            assert_eq!(
+                doms.current_decision_level(),
+                DecLvl::ROOT,
+                "the variable bounds may have evolved since root"
+            );
             let lp_var = self.solver.create_variable(
                 cst_int_to_long(doms.lb(cp_var)),
                 cst_int_to_long(doms.ub(cp_var)),
@@ -439,8 +440,6 @@ impl Lp {
             return Signed::Minus(*reif);
         }
 
-        let mut constraint = vec![];
-
         let mut lb: LongCst = 0;
         let mut ub: LongCst = 0;
 
@@ -448,8 +447,6 @@ impl Lp {
             let (elem_lb, elem_ub) = self.solver.get_init_bounds(factor, var);
             ub = ub.saturating_add(elem_ub);
             lb = lb.saturating_add(elem_lb);
-
-            constraint.push((var, factor));
         }
 
         // Create a variable `s` that we will constrain to be equal to `sum`.
@@ -621,7 +618,7 @@ impl Lp {
         cause: &InfeasibilityReason,
         domains: &DomainsSnapshot,
     ) -> Result<(), Contradiction> {
-        match cause {
+        let explanation = match cause {
             InfeasibilityReason::Certified(cert) => {
                 self.stats.num_certif += 1;
                 // The certificate was already verified by the LP solver itself (with floating point arithmetic);
@@ -634,24 +631,23 @@ impl Lp {
                 ) {
                     Some(explanation) => {
                         self.stats.num_val_certif += 1;
-                        self.stats.num_contradictions += 1;
-                        Err(Contradiction::Explanation(explanation))
+                        explanation
                     }
                     None => {
                         // We could not validate this certificate, so we ignore this LP infeasibility
                         // as we are lacking a proof that it is a real UNSAT and not an internal error due to, e.g.,
                         // floating point errors.
                         self.stats.num_unstable += 1;
-                        Ok(())
+                        return Ok(());
                     }
                 }
             }
             InfeasibilityReason::IncompatibleBounds(var) => {
-                let explanation = self.solver.explain_infeasible_var(*var, &self.bound_constrs);
-                self.stats.num_contradictions += 1;
-                Err(Contradiction::Explanation(explanation))
+                self.solver.explain_infeasible_var(*var, &self.bound_constrs)
             }
-        }
+        };
+        self.stats.num_contradictions += 1;
+        Err(Contradiction::Explanation(explanation))
     }
 
     /// The decision level that the LP mirrors. It cannot be greater than the CP solver's level.
