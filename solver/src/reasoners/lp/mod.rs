@@ -23,6 +23,8 @@ When that is the case, the LP will not be updated when the solver takes a new de
 keep trying to determine feasibility at the previous level.
 It is only when the simplex establishes feasibility of a given decision level that the LP will proceed to the next, in its next propagation.
 The LP only propagates at quiescence, once the other reasoners infer nothing, and makes a single check in each propagation.
+Optionally (see [`LpOptions::conflict_window`]), it only checks a node below the root once the solver has made enough
+conflicts under it, and then only while the solver is deeper than usual below it.
 
 As a consequence, the LP solver has a budget that is proportional to the number of decisions.
 Hence the LP is typically lagging behind the CP solver, and may detect unsatisfiability of a subtree that
@@ -119,6 +121,15 @@ pub struct LpOptions {
     ///
     /// The default value is controlled by [`LP_LEARNED_MAX_TERMS`].
     pub learned_max_terms: usize,
+    /// If positive, the LP checks a node of the CP solver below the root only once the solver has made this many
+    /// conflicts under it (the node's conflict window), and then only while the solver is at least as deep as the mean
+    /// level of these conflicts. Until then, the LP's next check stays at its own level, and an unfinished check pauses.
+    /// The idea is to check a node only once the search has shown that its subtree is large,
+    /// and only while the search works deeper below it than it usually did:
+    /// the nodes it works just below are mostly left by its own backjumps soon after.
+    ///
+    /// The default value is controlled by [`LP_CONFLICT_WINDOW`] (0: no window).
+    pub conflict_window: u64,
 }
 
 impl Default for LpOptions {
@@ -132,6 +143,7 @@ impl Default for LpOptions {
             max_work_credit: LP_MAX_WORK_CREDIT.get(),
             learned_rows: LP_LEARNED_ROWS.get(),
             learned_max_terms: LP_LEARNED_MAX_TERMS.get(),
+            conflict_window: LP_CONFLICT_WINDOW.get(),
         }
     }
 }
@@ -163,6 +175,9 @@ pub static LP_LEARNED_ROWS: EnvParam<bool> = EnvParam::new("ARIES_LP_LEARNED_ROW
 
 /// Maximum number of terms in certificates used to learn constraints (see [`LpOptions::learned_max_terms`]).
 pub static LP_LEARNED_MAX_TERMS: EnvParam<usize> = EnvParam::new("ARIES_LP_LEARNED_MAX_TERMS", "2000");
+
+/// Number of conflicts in the conflict window of each node (see [`LpOptions::conflict_window`]); 0 disables it.
+pub static LP_CONFLICT_WINDOW: EnvParam<u64> = EnvParam::new("ARIES_LP_CONFLICT_WINDOW", "0");
 
 /// An upper or lower bound constraint on a single LP variable.
 #[derive(Debug, Clone, Copy)]
@@ -242,6 +257,9 @@ struct Stats {
     num_check_timeouts: usize,
     /// Number of times the LP reported a numerical instability error.
     num_unstable: usize,
+    /// Number of propagations without a check, as the CP solver wasn't deeper than usual under the node to check
+    /// (see [`LpOptions::conflict_window`]).
+    num_window_skips: usize,
 }
 
 impl Stats {
@@ -259,8 +277,20 @@ impl Stats {
             num_contradictions: 0,
             num_check_timeouts: 0,
             num_unstable: 0,
+            num_window_skips: 0,
         }
     }
+}
+
+/// The conflict window of a node of the CP solver: its first conflicts (see [`LpOptions::conflict_window`]).
+#[derive(Clone, Copy, Default)]
+struct ConflictWindow {
+    /// The number of conflicts of the solver when the node was created.
+    start: u64,
+    /// The sum of the levels of the conflicts in the window.
+    level_sum: u64,
+    /// The number of conflicts in the window.
+    num_conflicts: u64,
 }
 
 /// A variable of the LP solver.
@@ -331,8 +361,12 @@ pub struct Lp {
     num_credited_updates: u64,
     /// Whether the last check ended without a conclusion (out of pivots or work, or numerically unstable).
     /// Such a check goes on at the same level in the next propagation, while after a finished check,
-    /// the next one is at [`Self::next_check_level`].
+    /// the next one may be one level deeper (see [`Self::level_to_check`]).
     unfinished_check: bool,
+    /// The number of conflicts of the solver so far (see [`Theory::on_conflict`]).
+    num_conflicts: u64,
+    /// For each level of the CP solver, the conflict window of its current node (see [`LpOptions::conflict_window`]).
+    windows: Vec<ConflictWindow>,
 }
 
 impl Default for Lp {
@@ -369,6 +403,8 @@ impl Lp {
             total_work_credit: 0.0,
             num_credited_updates: 0,
             unfinished_check: false,
+            num_conflicts: 0,
+            windows: Vec::new(),
         }
     }
     /// Enables propagation and constraints registration of the LP
@@ -667,10 +703,23 @@ impl Lp {
         self.cp_decision_level.current_decision_level()
     }
 
-    /// The level of the LP's next check, once its last check is finished:
-    /// one level deeper than the LP's, if the CP solver is deeper.
-    fn next_check_level(&self) -> DecLvl {
-        (self.lp_level() + 1).min(self.cp_level())
+    /// The level of the LP's check in this propagation, if any.
+    /// An unfinished check goes on at the LP's level. Otherwise, the check is one level deeper than the LP's
+    /// if the CP solver is deeper and has made enough conflicts under its node there, and at the LP's level if not.
+    /// With a conflict window, there is no check while the CP solver is shallower than the mean level
+    /// of the conflicts in the window of the check's node (see [`LpOptions::conflict_window`]).
+    fn level_to_check(&self) -> Option<DecLvl> {
+        let mut level = self.lp_level();
+        if !self.unfinished_check && self.cp_level() > level {
+            let start = self.windows[(level + 1).to_int() as usize].start;
+            if self.num_conflicts - start >= self.options.conflict_window {
+                level += 1;
+            }
+        }
+        let cp_level = self.cp_level().to_int() as u64;
+        let window = self.windows.get(level.to_int() as usize);
+        let deep_enough = window.is_none_or(|w| cp_level * w.num_conflicts >= w.level_sum);
+        deep_enough.then_some(level)
     }
 
     /// The deadline by which an LP solver call must finish.
@@ -729,18 +778,17 @@ impl Theory for Lp {
         if self.options.work_credit_per_update > 0.0 {
             self.grow_work_credit(cp_doms);
         }
-        self.stats.num_propagate += 1;
 
         // `cp_doms` are the domains of the CP solver, at its current level.
         // The LP is not allowed to operate on them but must instead
         // operate on the domains as they were at the LP level (`lp_doms` below).
 
-        // an unfinished check goes on at its own level
-        let check_level = if self.unfinished_check {
-            self.lp_level()
-        } else {
-            self.next_check_level()
+        // the conflict window may hold back the check
+        let Some(check_level) = self.level_to_check() else {
+            self.stats.num_window_skips += 1;
+            return Ok(());
         };
+        self.stats.num_propagate += 1;
 
         // run a loop over the levels added to the LP up to the check's level, which ends with a single check there.
         loop {
@@ -812,6 +860,23 @@ impl Theory for Lp {
         true
     }
 
+    // The conflict's level is added to the windows that are still open, among those of the nodes above it
+    // (see `LpOptions::conflict_window`).
+    fn on_conflict(&mut self) {
+        self.num_conflicts += 1;
+        if self.options.conflict_window == 0 {
+            return;
+        }
+        let level = self.cp_level().to_int() as u64;
+        // (the root has no window)
+        for w in self.windows.iter_mut().take(level as usize + 1).skip(1) {
+            if self.num_conflicts - w.start <= self.options.conflict_window {
+                w.level_sum += level;
+                w.num_conflicts += 1;
+            }
+        }
+    }
+
     // Only the literals set by the learned constraints are explained: the LP itself only gives contradictions
     fn explain(
         &mut self,
@@ -846,6 +911,9 @@ impl Theory for Lp {
             if self.options.learned_rows {
                 self.learned.print_stats();
             }
+            if self.options.conflict_window > 0 {
+                println!("# skipped checks (conflict window): {}", self.stats.num_window_skips);
+            }
         } else {
             println!("DISABLED");
         }
@@ -862,7 +930,18 @@ impl Backtrack for Lp {
         self.total_allowed_pivots += self.options.pivots_per_decision;
 
         // track solver level
-        self.cp_decision_level.save_state()
+        let level = self.cp_decision_level.save_state();
+
+        // the CP solver's new node starts with an empty conflict window (see `LpOptions::conflict_window`)
+        let index = level.to_int() as usize;
+        if self.windows.len() <= index {
+            self.windows.resize(index + 1, ConflictWindow::default());
+        }
+        self.windows[index] = ConflictWindow {
+            start: self.num_conflicts,
+            ..Default::default()
+        };
+        level
     }
 
     fn num_saved(&self) -> u32 {
@@ -1553,5 +1632,49 @@ mod tests {
         assert!(expl.literals().contains(&p.leq(-1)), "{:?}", expl.literals());
         assert!(expl.literals().contains(&q.leq(-1)), "{:?}", expl.literals());
         assert_eq!(lp.learned.num_contradictions, 1);
+    }
+
+    /// With a conflict window of 2, the LP checks the node at level 1 only once the solver has made 2 conflicts under it,
+    /// and then only while the solver is at least as deep as their mean level (2 here).
+    #[test]
+    fn test_conflict_window() {
+        let mut d = Domains::new();
+        let mut lp = Lp::default();
+        lp.options.conflict_window = 2;
+        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+
+        let a = lp.create_auxiliary_variable(0, 1);
+        lp.enable();
+        // `a - 1 <= 0`
+        lp.add_linear_leq_constraint(vec![(a, 1)], -1, Lit::TRUE, &d);
+
+        let save = |d: &mut Domains, lp: &mut Lp| {
+            d.save_state();
+            lp.save_state();
+        };
+        let restore = |d: &mut Domains, lp: &mut Lp| {
+            lp.restore_last();
+            d.restore_last();
+        };
+
+        // no conflict under the node at level 1 yet: the LP stays at the root
+        save(&mut d, &mut lp);
+        assert!(lp.propagate(&mut d).is_ok());
+        assert_eq!(lp.lp_level(), DecLvl::ROOT);
+
+        // two conflicts at level 2, under two nodes there
+        for _ in 0..2 {
+            save(&mut d, &mut lp);
+            lp.on_conflict();
+            restore(&mut d, &mut lp);
+        }
+        // back at level 1, the solver is shallower than usual under the node there
+        assert!(lp.propagate(&mut d).is_ok());
+        assert_eq!(lp.lp_level(), DecLvl::ROOT);
+        assert_eq!(lp.stats.num_window_skips, 1);
+
+        save(&mut d, &mut lp);
+        assert!(lp.propagate(&mut d).is_ok());
+        assert_eq!(lp.lp_level(), DecLvl::new(1));
     }
 }
