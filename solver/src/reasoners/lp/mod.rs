@@ -22,7 +22,8 @@ Each time a decision is made (as witnessed by a save_state call), the LP is give
 When this number is small, the LP checker might not be able to provide a conclusion on the feasibility of the LP.
 When that is the case, the LP will not be updated when the solver takes a new decision and the next propagate will
 keep trying to determine feasibility at the previous level. It is only when the simplex establishes feasibility of a given
-decision level that the LP will proceed to the next.
+decision level that the LP will proceed to the next, in its next propagation.
+The LP only propagates at quiescence, once the other reasoners infer nothing, and makes a single check in each propagation.
 
 The consequences are thus that the LP solver as a budget that is proportional to the number of decisions.
 Hence the LP is typically lagging behind the CP solver, and may detect unsatisfiability of a subtree that the
@@ -325,6 +326,10 @@ pub struct Lp {
     total_work_credit: f64,
     /// Number of events pushed on the solver's trail when the work credit last grew.
     num_credited_updates: u64,
+    /// Whether the last check ended without a conclusion (out of pivots or work, or numerically unstable).
+    /// Such a check goes on at the same level in the next propagation, while after a finished check,
+    /// the next one is at [`Self::next_check_level`].
+    unfinished_check: bool,
 }
 
 impl Default for Lp {
@@ -365,6 +370,7 @@ impl Lp {
             total_allowed_pivots: LP_INITIALLY_ALLOWED_PIVOTS.get(),
             total_work_credit: 0.0,
             num_credited_updates: 0,
+            unfinished_check: false,
         }
     }
     /// Activate propagation and constraints registration of the LP
@@ -668,6 +674,12 @@ impl Lp {
         self.cp_decision_level.current_decision_level()
     }
 
+    /// The level of the LP's next check, once its last check is finished:
+    /// one level deeper than the LP's, if the solver is deeper.
+    fn next_check_level(&self) -> DecLvl {
+        (self.lp_level() + 1).min(self.solver_lvl())
+    }
+
     /// Determines the deadline which an LP solver call must finish.
     ///
     /// Note that the deadline is expressed in a maximum number of pivots over the entire
@@ -713,21 +725,21 @@ impl Theory for Lp {
         if self.options.work_credit_per_update > 0.0 {
             self.grow_work_credit(domains);
         }
+        self.stats.num_propagate += 1;
 
         // the domains in the CP solver. We are not allowed to operate on them but
         // must instead operate on the domains as they were on the LP level.
         let cp_domains = domains;
 
-        // marker for whether we bump the LP level in the propagation.
-        // Initially true to kickstart at least one propagation loop
-        let mut increased_level = true;
+        // an unfinished check goes on at its own level
+        let check_level = if self.unfinished_check {
+            self.lp_level()
+        } else {
+            self.next_check_level()
+        };
 
-        // run a loop, that will be allowed to restart if be concluded feasibility of the
-        // current LP level (which is thus bumped to the next).
-        while increased_level {
-            increased_level = false;
-            self.stats.num_propagate += 1;
-
+        // run a loop over the levels added to the LP up to the check's level, which ends with a single check there.
+        loop {
             // mirror the domains of the LP level.
             let domains = DomainsSnapshot::up_to(cp_domains, self.lp_level());
 
@@ -786,18 +798,19 @@ impl Theory for Lp {
                 }
             }
 
+            if self.lp_level() < check_level {
+                self.trail.save_state(); // bump LP level
+                continue;
+            }
+
             // check feasibility with a maximum number of pivot operation.
             let feas_result = self.solver.check_feasibility(self.lp_dealine());
 
             match feas_result {
                 Ok(FeasibilityStatus::Feasible) => {
                     // we proved feasibility \o/
-                    // we are allowed to go to next level (if there is already one)
-                    if self.solver_lvl() > self.lp_level() {
-                        self.trail.save_state(); // bump LP level
-                        increased_level = true // enable a new round of propagation
-                    }
-                    debug_assert!(self.lp_level() <= self.solver_lvl());
+                    // the next propagation is allowed to go to the next level
+                    self.unfinished_check = false;
                     self.stats.num_feasible += 1;
                 }
                 Ok(FeasibilityStatus::Infeasible(cause)) => {
@@ -806,20 +819,28 @@ impl Theory for Lp {
                     // if we are here, it means we could not validate the infeasibility T_T
                     // TODO: right now we do nothing but we may want to take some measure
                     // to improve numerical stability or decrease the computational effort
+                    // (the LP moves on to the next level, where a later check may give a valid certificate)
+                    self.unfinished_check = false;
                 }
                 Err(SolverFailure::Timeout) => {
-                    // not enough time allocated to the LP, we will continue later
+                    // not enough time allocated to the LP, we will continue later at the same level
                     self.stats.num_check_timeouts += 1;
+                    self.unfinished_check = true;
                 }
                 Err(SolverFailure::Unstable) => {
                     // solver had numerical problems and could not reach a conclusion
                     // TODO: see above, we may want to take measures to improve results or reduce cost
                     self.stats.num_unstable += 1;
+                    self.unfinished_check = true;
                 }
             }
+            return Ok(());
         }
+    }
 
-        Ok(())
+    fn propagate_at_quiescence_only(&self) -> bool {
+        // the LP's checks are costly, so it waits for the other reasoners to infer all they can
+        true
     }
 
     // Should not be called as this reasoner never infers new lit, it only gives contradictions
@@ -897,6 +918,8 @@ impl Backtrack for Lp {
                 self.pending_bound_constrs_applied_at = None;
             }
             debug_assert_eq!(self.solver_lvl(), self.lp_level());
+            // an unfinished check at the undone level is dropped
+            self.unfinished_check = false;
         }
     }
 }
