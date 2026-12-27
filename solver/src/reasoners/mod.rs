@@ -66,6 +66,10 @@ pub trait Theory: Backtrack + Send + 'static {
 
     fn clone_box(&self) -> Box<dyn Theory>;
 
+    /// Called by the solver at each of its conflicts, whichever reasoner found it,
+    /// before the solver backtracks (i.e. still at the level of the conflict).
+    fn on_conflict(&mut self) {}
+
     /// If true, the solver only calls [`Self::propagate`] at quiescence
     /// (i.e. only when the reasoners called before it cannot infer anything more).
     fn propagate_at_quiescence_only(&self) -> bool {
