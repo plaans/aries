@@ -20,18 +20,18 @@ use itertools::Itertools;
 
 /// How the current value of a bound was established, i.e. what justifies it in an explanation.
 ///
-/// It is recorded in the bound history ([`IntBounds`]) whenever the bound is updated and restored on backtrack.
+/// It is stored with the bound in [`IntBounds`] whenever the bound is updated, and restored with it on backtrack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundJustification {
     /// The bound holds unconditionally: initial bound of the variable,
-    /// or bound of a trigger whose condition is entailed at the root of the main model.
+    /// or bound of a trigger whose condition is entailed at the root of the CP solver.
     Unconditional,
-    /// The bound was pushed by the synchronization with the main model, which entails it:
-    /// `lit` is the literal of the main-model event that justified it.
-    /// Only variables mapped to a var of the main model receive such bounds.
+    /// The bound was pushed by the synchronization with the CP solver, which entails it:
+    /// `lit` is the literal of the CP solver's event that justified it.
+    /// Only variables mapped to a CP variable receive such bounds.
     CpModel(Lit),
     /// The bound was pushed by a bound-update trigger (see `Lp::add_bound_update_trigger`):
-    /// the main model does not entail it, only `cause` justifies it.
+    /// the CP solver does not entail it, only the trigger justifies it.
     Trigger(BoundConstraintId),
 }
 
@@ -47,7 +47,7 @@ impl BoundJustification {
         }
     }
 }
-/// Used to store the bounds of our variable and the justification of each of them (useful for explanations)
+/// The current bounds of an LP variable, each with its justification (for explanations).
 #[derive(Clone, PartialEq)]
 pub(super) struct IntBounds {
     pub(super) lower: LongCst,
@@ -62,27 +62,31 @@ impl fmt::Debug for IntBounds {
     }
 }
 
-/// Stores a constraint of our lp with integer coefficients, necessary to verify the certificate
+/// A constraint of the LP with integer coefficients, to validate the certificates exactly.
 ///
-/// No need to store a bound or an operator as all of our constraints are equalities between an s variable and linear sum of x variables
+/// All the constraints are equalities between a reification variable and a linear sum (`sum = 0`), so neither a bound nor an operator is stored.
 pub type IntegerConstraint = super::LpSum;
 
-/// Interface with the aries-lp solver, also used to verify its certificates
+/// The aries-lp solver, with an exact integer copy of its constraints and bounds, to validate and explain its certificates.
 #[derive(Clone)]
 pub struct Solver {
     pub(super) lp: Lp,
+    /// The initial bounds with which each variable was added (by [`Variable::idx`]).
     pub init_bounds: Vec<(LongCst, LongCst)>,
-    /// Used to store an exact version of our original problem with integers
+    /// The current bounds of the variables, with their justifications (by [`Variable::idx`]).
     pub(super) bounds: Vec<IntBounds>,
+    /// The constraints of the LP, with integer coefficients.
     pub(super) constraints: Vec<IntegerConstraint>,
 
-    /// If true, refined explanation are used with minimization based on [`crate::reasoners::cp::linear`]
+    /// If true, explanations are refined (see [`Solver::explain_leq`]) using a minimization based on [`crate::reasoners::cp::linear`].
     pub(super) is_explanation_refined: bool,
 
-    /// Maps aries-lp [`Variable`] with their corresponding [`Var`] in aries solver (therefore slack variables do not appear)
+    /// Maps the LP variables to the CP variables they mirror (auxiliary and reification variables have none).
     ///
-    /// Variable can't be used directly as the key, therefore we use their associated index: [`Variable::idx()`]
-    pub(super) map_lp_to_aries: RefMap<usize, Var>,
+    /// Keyed by [`Variable::idx()`], as [`Variable`] can't be used directly as a key.
+    pub(super) lp_to_cp: RefMap<usize, Var>,
+    /// Maps the CP variables to the LP variables that mirror them (for those in posted constraints).
+    pub(super) cp_to_lp: RefMap<Var, Variable>,
 }
 
 impl PartialEq for Solver {
@@ -101,20 +105,21 @@ impl Solver {
             bounds: Vec::new(),
             constraints: Vec::new(),
             is_explanation_refined,
-            map_lp_to_aries: RefMap::default(),
+            lp_to_cp: RefMap::default(),
+            cp_to_lp: RefMap::default(),
         }
     }
 
-    /// Create a new solver variable both for Problem and the mirror of our problem
+    /// Creates an LP variable, both in the LP and in its exact integer copy.
     pub fn create_variable(&mut self, lb: LongCst, ub: LongCst, stats: &mut Stats) -> Variable {
         let var = self.lp.add_var(0.0, (lb as f64, ub as f64));
 
-        const TRESHOLD_WARNING: i128 = 1_i128 << 40; // Experimentally computed
+        const THRESHOLD_WARNING: i128 = 1_i128 << 40; // Experimentally computed
 
-        if (lb as i128) > TRESHOLD_WARNING
-            || (lb as i128) < -TRESHOLD_WARNING
-            || (ub as i128) > TRESHOLD_WARNING
-            || (ub as i128) < -TRESHOLD_WARNING
+        if (lb as i128) > THRESHOLD_WARNING
+            || (lb as i128) < -THRESHOLD_WARNING
+            || (ub as i128) > THRESHOLD_WARNING
+            || (ub as i128) < -THRESHOLD_WARNING
         {
             tracing::warn!(
                 "Variable {} in the LP has important bounds, may compromise LP stability",
@@ -137,7 +142,7 @@ impl Solver {
         var
     }
 
-    /// Returns always valid bounds for `var * factor`
+    /// The range of the term `factor * var` over the initial bounds of `var` (which always hold)
     pub fn get_init_bounds(&self, factor: IntCst, var: Variable) -> (LongCst, LongCst) {
         let factor = cst_int_to_long(factor);
         let (lb, ub) = self.init_bounds[var.idx()];
@@ -148,7 +153,7 @@ impl Solver {
         }
     }
 
-    /// Set a new Upper/Lower bound for the given variable
+    /// Sets a new upper or lower bound of the given variable.
     ///
     /// `justification` tells how the new bound was established (and it will be used to build the explanations involving it).
     ///
@@ -197,12 +202,12 @@ impl Solver {
         Ok(restricts)
     }
 
-    /// Set a new Upper/Lower bound for the given variable if it is more restrictive than the old bound
-    /// Returns true/false whether if the bound was effectively modified or not
+    /// Sets a new upper or lower bound of the given variable, if it is tighter than the current one (trailed: undone on backtrack).
+    /// Returns whether the bound was modified.
     ///
     /// # Errors
     ///
-    /// Will return an error if the problem is immediatly detected as infeasible.
+    /// Will return an error if the problem is immediately detected as infeasible.
     pub fn set_bound_restrict(
         &mut self,
         c: &BoundRestriction,
@@ -246,7 +251,7 @@ impl Solver {
         Ok(false)
     }
 
-    /// Checks whether the current LP is feasible, with given time budget.
+    /// Checks whether the current LP is feasible, within the given budget.
     pub fn check_feasibility(
         &mut self,
         deadline: Deadline,
@@ -254,7 +259,7 @@ impl Solver {
         self.lp.check_feasibility_with_deadline(deadline)
     }
 
-    /// Add a new constraint in both float and integer problems
+    /// Adds a constraint `lin_sum = 0`, both to the LP and to its exact integer copy.
     pub fn add_constraint(&mut self, lin_sum: LpSum) {
         let float_lin_sum: Vec<(Variable, f64)> = lin_sum.iter().map(|(var, coef)| (var, coef as f64)).collect();
 
@@ -263,7 +268,7 @@ impl Solver {
         self.constraints.push(lin_sum);
     }
 
-    /// Return the maximum value that the given linear sum can take to respect to its variable bounds
+    /// The maximum of a linear sum (one coefficient per variable) over the current bounds, None on overflow.
     fn max_lin_sum(&self, lin_sum: &[i128]) -> Option<i128> {
         lin_sum.iter().enumerate().try_fold(0i128, |acc, (i, &coeff)| {
             if coeff == 0 {
@@ -282,7 +287,7 @@ impl Solver {
         })
     }
 
-    /// Return the minimum value that the given linear sum can take respect to its bounds
+    /// The minimum of a linear sum (one coefficient per variable) over the current bounds, None on overflow.
     fn min_lin_sum(&self, lin_sum: &[i128]) -> Option<i128> {
         lin_sum.iter().enumerate().try_fold(0i128, |acc, (i, &coeff)| {
             if coeff == 0 {
@@ -301,16 +306,16 @@ impl Solver {
         })
     }
 
-    /// Convert a certificate with f64 coefficients in an a equivalent i128 certificate
+    /// Converts a certificate's f64 multipliers into i128 ones (scaled by 2^52, then truncated).
     fn convert_certificate_i128(cert: &[f64]) -> Vec<i128> {
         let coef = 2.0_f64.powi(52); // 52
 
         cert.iter().map(|x| (x * coef).trunc() as i128).collect()
     }
 
-    /// Verify the certificate of unsatisfiability
+    /// Validates a certificate of infeasibility, with exact integer arithmetic.
     ///
-    /// Returns None if the certificate isn't valid, otherwise returns the Explanation of unsatisfiability
+    /// Returns None if the certificate isn't valid, otherwise the explanation of the infeasibility.
     pub fn check_certificate(
         &mut self,
         cert: &[f64],
@@ -440,22 +445,22 @@ impl Solver {
             };
 
             match justification {
-                // The bound was pushed by the synchronization with the main model, which entails it:
-                // the events of the main model's history justify it and can be minimized.
-                // The synchronization only concerns variables that are mapped to a var in aries solver.
+                // The bound was pushed by the synchronization with the CP solver, which entails it:
+                // the events of the CP solver's history justify it and can be minimized.
+                // The synchronization only concerns variables that are mapped to a CP variable.
                 BoundJustification::CpModel(_) => {
                     let &var = self
-                        .map_lp_to_aries
+                        .lp_to_cp
                         .get(idx)
-                        .expect("a bound entailed by the main model can only be set on a variable mapped to it");
+                        .expect("a bound entailed by the CP solver can only be set on a variable mapped to it");
                     let sum_elem = SumElem::new(coef, var);
 
                     if let Some(event) = LbBoundEvent::new(sum_elem, domains) {
                         // there is a lower bound event on this element, add it to the set of culprits for later processing
                         culprits.push(event)
                     } else {
-                        // no event associated to the element, which means its value is entailed at the ROOT
-                        // Hence it does need to be present in the explanation, but should cancel its contribution to the UB
+                        // no event associated to the element, which means its value is entailed at the ROOT.
+                        // Hence it does not need to be in the explanation, but its contribution cancels from the UB
                         let elem_var_lb = domains.lb(sum_elem.var);
                         debug_assert_eq!(
                             domains.entailing_level(Lit::geq(sum_elem.var, elem_var_lb as IntCst)),
@@ -519,7 +524,7 @@ impl Solver {
                     culprits_lb += prev_lb;
                     // println!("  > to prev")
                 } else {
-                    // there was no previous event (ie the previous lower bound always holds)
+                    // there was no previous event (i.e. the previous lower bound always holds)
                     debug_assert_eq!(
                         domains.entailing_level(domains.get_event(event_idx).previous_literal()),
                         DecLvl::ROOT
@@ -582,7 +587,7 @@ impl Solver {
         self.explain_leq_basic(opp_constraint, bc_store)
     }
 
-    /// Return an explanation containing the upper and lower lit associated with a var, used to explain trivial errors (with no certificate)
+    /// Explains the incompatible bounds of a variable (its lower bound above its upper bound): the justifications of both.
     pub fn explain_infeasible_var(&self, var: Variable, bc_store: &BoundConstraintsStore) -> Explanation {
         let mut explanation = Explanation::new();
 

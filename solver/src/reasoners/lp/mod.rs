@@ -6,32 +6,30 @@ of the integer problem. In parallel, an exact integer version of the problem is 
 to allow the exact validation of unsat certificates (`Solver::check_certificate()`), thereby guaranteeing soundness whenever
 infeasibility is detected.
 
-
 Its entry point is the function [`Lp::add_linear_leq_constraint()`], which is used to post
 [`crate::lang::CoreExpr::LinearLeq`] constraints to the reasoner.
 It is the responsibility of the caller to linearize other types of constraints before posting
 them to the LP.
 
-The reasoner uses an underlying LP solver, using a dual-revised simplex algorithm. In many problems,
-the LP relaxation can detect early that entire subtrees are infeasible. However, solving the LP (even just for feasibility)
-is typically much slower than a typical propagation budget and many terribly slow down the solver
-(sometime for no benefit).
-To limit the downsides (while keeping the upsides), the LP reasoner operates on computational budget,
+The reasoner uses an underlying LP solver, with a revised dual simplex algorithm.
+In many problems, the LP relaxation can detect early that entire subtrees are infeasible.
+However, solving the LP (even just for feasibility) is typically much slower than a typical propagation,
+and may slow down the solver a lot (sometimes for no benefit).
+To limit the downsides (while keeping the upsides), the LP reasoner operates on a computational budget,
 expressed as a number of pivot operations per decision of the solver.
-Each time a decision is made (as witnessed by a save_state call), the LP is given a number additional pivots allowance.
-When this number is small, the LP checker might not be able to provide a conclusion on the feasibility of the LP.
+Each time a decision is made (as witnessed by a save_state call), the LP is given an additional allowance of pivots.
+When this allowance is small, the LP checker might not be able to provide a conclusion on the feasibility of the LP.
 When that is the case, the LP will not be updated when the solver takes a new decision and the next propagate will
-keep trying to determine feasibility at the previous level. It is only when the simplex establishes feasibility of a given
-decision level that the LP will proceed to the next, in its next propagation.
+keep trying to determine feasibility at the previous level.
+It is only when the simplex establishes feasibility of a given decision level that the LP will proceed to the next, in its next propagation.
 The LP only propagates at quiescence, once the other reasoners infer nothing, and makes a single check in each propagation.
 
-The consequences are thus that the LP solver as a budget that is proportional to the number of decisions.
-Hence the LP is typically lagging behind the CP solver, and may detect unsatisfiability of a subtree that the
-CP solver has already spent many decisions/conflict in.
-THis however generally a good trade-off because the if the subtree that could be cut is very large, the LP
-will eventually get enough budget to prune it (just with some delay). On the other hand, if the small tree,
-is small, the CP solver will close with limited time lost on the LP solver.
-
+As a consequence, the LP solver has a budget that is proportional to the number of decisions.
+Hence the LP is typically lagging behind the CP solver, and may detect unsatisfiability of a subtree that
+the CP solver has already spent many decisions/conflicts in.
+This, however, is generally a good trade-off: if the subtree that could be cut is very large, the LP
+will eventually get enough budget to prune it (just with some delay), while if the tree is small,
+the CP solver will close with limited time lost on the LP solver.
 
 > **Important:** This reasoner is **disabled by default**.
 > To enable it, set the environment variable **`ARIES_LP_ENABLE=true`** or overwrite the EnvParam [`LP_ENABLE`] using [`EnvParam::set()`].
@@ -57,7 +55,7 @@ use aries_lp::prelude::*;
 
 use crate::{
     backtrack::{Backtrack, DecLvl, DecisionLevelTracker, ObsTrailCursor, Trail},
-    collections::ref_store::{RefMap, RefVec},
+    collections::ref_store::RefVec,
     core::{
         IntCst, Lit, LongCst, Var, cst_int_to_long,
         literals::Watches,
@@ -89,8 +87,8 @@ pub struct LpOptions {
     pub is_explanation_refined: bool,
     /// Number of pivots allowed for each decision.
     ///
-    /// THe default value is controlled by [`LP_PIVOTS_PER_DECISION`].
-    /// THe best value is very problem-dependent and the default is typically very small (~0.1).
+    /// The default value is controlled by [`LP_PIVOTS_PER_DECISION`].
+    /// The best value is very problem-dependent and the default is typically very small (~0.1).
     pub pivots_per_decision: f64,
     /// If true, the anti-degeneracy perturbations of the simplex adapt during long feasibility checks:
     /// once a check has made [`Self::adaptive_perturbations_after_pivots`] dual pivots, they grow tenfold
@@ -132,7 +130,7 @@ impl Default for LpOptions {
     }
 }
 
-/// Used to enable/disable the lp reasoner
+/// Used to enable/disable the LP reasoner
 ///
 /// Can be set either from the env variable **`ARIES_LP_ENABLE`**
 /// or within the code with: `LP_ENABLE.set(true/false)`
@@ -200,18 +198,17 @@ impl From<BoundConstraintId> for usize {
 
 type BoundConstraintsStore = RefVec<BoundConstraintId, (Conjunction, BoundRestriction)>;
 
-/// Store all the necessary information for backtracking after modifying a bound
-///
-/// The old value and justification are necessary as they will overwrite the current ones
+/// A change of a bound of an LP variable, with what is needed to undo it on backtrack
+/// (notably the old value and justification, which then overwrite the current ones).
 #[derive(Clone)]
 struct LpEvent {
-    /// variable affected by the bound change
+    /// The variable whose bound changed
     var: Variable,
-    /// bound modified
+    /// The bound that changed
     bound: Bound,
-    /// Old value for the bound that needs to overwrite the new one when backtracking
+    /// The old value of the bound, restored on backtrack
     old_val: LongCst,
-    /// Justification associated with this bound and value
+    /// The old justification of the bound, restored on backtrack
     old_justification: BoundJustification,
 }
 
@@ -231,9 +228,9 @@ struct Stats {
     num_val_certif: usize,
     /// Number of overflows detected during the certificate verification
     num_overflow: usize,
-    /// Number of proven infeasibility
+    /// Number of contradictions (proven infeasibilities)
     num_contradictions: usize,
-    /// Number of timeouts
+    /// Number of checks that ran out of pivots (or work)
     num_check_timeouts: usize,
     /// Number of times the LP reported a numerical instability error.
     num_unstable: usize,
@@ -271,17 +268,17 @@ enum Signed<T> {
 
 /// Struct that implements the [`Theory`] trait (reasoner).
 ///
-/// It encapsulates all the necessary information to run the lp solver on the posted constraints.
+/// It encapsulates all the necessary information to run the LP solver on the posted constraints.
 ///
 /// The propagation can be dynamically activated / deactivated through the following methods: [`Lp::activate()`] and [`Lp::deactivate()`].
 /// This can be useful to avoid an overhead of the lp reasoner over the others if its not relevant.
 #[derive(Clone)]
 pub struct Lp {
     id: ReasonerId,
-    /// Encapsulates both float and integer versions of our constraints and an instance of the aries-lp solver
+    /// Encapsulates the aries-lp solver, with an exact integer copy of its constraints and bounds (to validate its certificates)
     solver: Solver,
-    /// Associates each bound constraint identifiers with a trigger (conjunction of CP literals) and a corresponding bound restriction.
-    /// the constraint is applied to the LP as soon as all the literals of its trigger are entailed.
+    /// The bound constraints: each one has a trigger (a conjunction of CP literals) and a bound restriction,
+    /// which is applied to the LP as soon as all the literals of the trigger are entailed.
     bound_constrs: BoundConstraintsStore,
     /// Indices in `bound_constrs` of the constraints whose cause was already entailed when
     /// they were registered, and that are thus waiting to be applied at the next propagation.
@@ -289,20 +286,18 @@ pub struct Lp {
     /// Decision level at which the pending constraints were last applied. No watch can trigger them
     /// again, so backtracking below it makes them all pending anew.
     pending_bound_constrs_applied_at: Option<DecLvl>,
-    /// Associates linear sums with its corresponding reifying variable in the aries-lp solver.
-    /// The sums are simplified, i.e. their terms are sorted those sharing the same var are merged.
+    /// Associates linear sums with their reification variable in the LP.
+    /// The sums are normalized: their terms are sorted, and those sharing a variable are merged.
     ///
     /// Used to avoid duplicate variables for the same sum (or its opposite).
     reifications: HashMap<LpSum, Variable>,
-    /// Maps var from aries solver with their corresponding variable in minilp (if they appear in the post constraints)
-    memory_x_main: RefMap<Var, Variable>,
-    model_events: ObsTrailCursor<Event>,
+    /// The events of the CP solver not read yet.
+    cp_events: ObsTrailCursor<Event>,
     /// The watcher corresponds to an index in `bound_constrs_lit_vec`
     watches: Watches<BoundConstraintId>,
     /// History of changes made to the LP with all information necessary to undo them.
     ///
-    /// The trail may have less saved states as the CP solver we evolve in because the reasoner is typically lagging behind due to
-    /// a bounded computational effort.
+    /// It may have fewer saved levels than the CP solver, as the LP typically lags behind it due to its bounded computational effort.
     trail: Trail<LpEvent>,
     /// Mirrors the decision level of the CP solver. Incremented/decremented each time a save/restore is invoked.
     ///
@@ -357,9 +352,8 @@ impl Lp {
             pending_bound_constrs_applied_at: None,
 
             reifications: HashMap::new(),
-            memory_x_main: RefMap::default(),
 
-            model_events: ObsTrailCursor::new(),
+            cp_events: ObsTrailCursor::new(),
             watches: Default::default(),
             trail: Default::default(),
             cp_decision_level: DecisionLevelTracker::new(),
@@ -409,23 +403,23 @@ impl Lp {
     /// Creates a new variable in the LP that directly mirrors the given CP variable.
     ///
     /// Any bound change to the CP variable will be reflected in the LP.
-    /// If the CP variable is already bound to an LP variable, this one is returned (no new LP variable is created in this case.).
-    pub fn bind_cp_var(&mut self, solver_var: Var, doms: &Domains) -> LpVar {
+    /// If the CP variable is already bound to an LP variable, this one is returned (no new LP variable is created in this case).
+    pub fn bind_cp_var(&mut self, cp_var: Var, doms: &Domains) -> LpVar {
         debug_assert_eq!(
             doms.current_decision_level(),
             DecLvl::ROOT,
             "the variable bounds may have evolved since root"
         );
-        if let Some(lp_var) = self.memory_x_main.get(solver_var) {
+        if let Some(lp_var) = self.solver.cp_to_lp.get(cp_var) {
             *lp_var
         } else {
             let lp_var = self.solver.create_variable(
-                cst_int_to_long(doms.lb(solver_var)),
-                cst_int_to_long(doms.ub(solver_var)),
+                cst_int_to_long(doms.lb(cp_var)),
+                cst_int_to_long(doms.ub(cp_var)),
                 &mut self.stats,
             );
-            self.memory_x_main.insert(solver_var, lp_var);
-            self.solver.map_lp_to_aries.insert(lp_var.idx(), solver_var);
+            self.solver.cp_to_lp.insert(cp_var, lp_var);
+            self.solver.lp_to_cp.insert(lp_var.idx(), cp_var);
             lp_var
         }
     }
@@ -436,11 +430,11 @@ impl Lp {
             .create_variable(cst_int_to_long(lb), cst_int_to_long(ub), &mut self.stats)
     }
 
-    /// Retrieve a single variable `s` that is constrained to always be equals to the given linear `sum`.
+    /// Returns a single variable `s` that is constrained to always be equal to the given linear `sum`.
     ///
-    /// In the general case, this means creating a new LP variable `s` and impose a constraint `sum = s` in the LP.
+    /// In the general case, this means creating a new LP variable `s` and imposing a constraint `sum = s` in the LP.
     ///
-    /// The function returns the `{+,-}s` variable where the sign is required to avoid duplicated reification variables.
+    /// It returns `+s` or `-s`: the sign lets a sum and its opposite share the same reification variable.
     fn reify_sum(&mut self, sum: LpSum) -> Signed<LpVar> {
         // if the sum is exactly one variable, with factor +/-1, no need for a new variable to reify.
         if let Some((var, 1)) = sum.as_single_term() {
@@ -450,7 +444,7 @@ impl Lp {
             return Signed::Minus(var);
         }
 
-        // if already have this sum in our cache, just reuse the reification variable.
+        // if we already have this sum in our cache, just reuse the reification variable.
         if let Some(reif) = self.reifications.get(&sum) {
             return Signed::Plus(*reif);
         }
@@ -472,8 +466,8 @@ impl Lp {
             constraint.push((var, factor));
         }
 
-        // Create a variable `s` that we will constraint to be equal to `sum`.
-        // Its bounds corresponds to the min/max value that the sum can take.
+        // Create a variable `s` that we will constrain to be equal to `sum`.
+        // Its bounds correspond to the min/max values that the sum can take.
         let s = self.solver.create_variable(lb, ub, &mut self.stats);
 
         // create a constraint such that `sum = s`
@@ -494,7 +488,7 @@ impl Lp {
     ///
     /// `active` is the activation [`Lit`], the constraint is only active when it is evaluated to `true` and present.
     ///
-    /// This method is convenience wrapper around [`Self::add_linear_leq_constraint`] which operates on CP variables.
+    /// This method is a convenience wrapper around [`Self::add_linear_leq_constraint`] which operates on CP variables.
     /// It will first bind any CP variable in the constraint with [`Self::bind_cp_var`] to an LP variable (creating one if necessary).
     pub fn add_cp_linear_leq_constraint(&mut self, sum: &LinSum, active: Lit, doms: &Domains) {
         let sum_cst = sum.constant();
@@ -525,7 +519,7 @@ impl Lp {
         let bound_val = cst_int_to_long(-sum_cst);
 
         // create a bound constraint (i.e. on a single variable) that is equivalent to this constraint.
-        // We dot this by reifying the sum into a single variable and determine the appropriate bound on this one.
+        // We do this by reifying the sum into a single variable and determining the appropriate bound on this one.
         let bound_constr = match self.reify_sum(sum_terms) {
             Signed::Plus(reif) => {
                 // sum_terms = reif
@@ -541,13 +535,13 @@ impl Lp {
             }
         };
 
-        // this constraint should be activated when `active is entailed and present
+        // this constraint should be activated when `active` is entailed and present
         let trigger = Conjunction::from([active, doms.presence(active)]);
         self.add_bound_update_trigger(trigger, bound_constr, doms);
     }
 
-    /// Adds a new bound-restriction trigger of the form `l1 & ... & ln => var {<=,>=} bound` where each `li` is a CP literal, `variable is an
-    /// LP variable, and `bound` is an integer value denoting  a new upper/lower bound of `variable`.
+    /// Adds a new bound constraint of the form `l1 & ... & ln => var {<=,>=} bound`, where each `li` is a CP literal (the trigger),
+    /// `var` is an LP variable, and `bound` is an integer value: a new upper/lower bound of `var`.
     ///
     /// This provides an additional mechanism for synchronizing the bounds of the LP variables to the domains in the CP solver.
     pub fn add_bound_update_trigger(
@@ -568,11 +562,11 @@ impl Lp {
             self.pending_bound_constrs.push(id);
         }
         if !entailed || self.current_decision_level() != DecLvl::ROOT {
-            // unless we are at ROOT AND the trigger is entailed, we place watch to we can check the trigger if one of its literals becomes true
+            // unless we are at ROOT AND the trigger is entailed, we place watches to check the trigger whenever one of its literals becomes true
             //
             // Note: if this becomes performance critical, we could use a single watch, always placed on an undecided literal
-            // but this would complicate the implementation and unlikely to be useful in practice as the the vast majority of case should involve only one/two
-            // literals in the conjunction.
+            // but this would complicate the implementation and is unlikely to be useful in practice,
+            // as the vast majority of cases should involve only one/two literals in the conjunction.
             for l in &trigger {
                 self.watches.add_watch(id, l);
             }
@@ -617,13 +611,13 @@ impl Lp {
 
     /// Attempts to derive a contradiction from a LP infeasibility and returns it as an error (to facilitate the propagation of the contradiction).
     ///
-    /// In theory, any LP infeasibility lead to a contradiction in the solver because the LP is a relaxation of the CP model.
-    /// However, the LP' simplex is using floating point arithmetic and it might the case that it hands out an incorrect result.
+    /// In theory, any LP infeasibility leads to a contradiction in the solver because the LP is a relaxation of the CP model.
+    /// However, the LP's simplex uses floating point arithmetic, and it might hand out an incorrect result.
     ///
     /// To isolate such errors from the solver, we validate the infeasibility justification from the LP with exact integer arithmetic.
     /// This may fail when 1) the LP's output was erroneous or 2) our conversion into integers lost some precision and invalidated the certificate.
     ///
-    /// In both cases (which should exceptional), we ignore the infeasibility and report that there is nothing to see.
+    /// In both cases (which should be exceptional), we ignore the infeasibility and report that there is nothing to see.
     fn explain_infeasibility(
         &mut self,
         cause: &InfeasibilityReason,
@@ -632,9 +626,8 @@ impl Lp {
         match cause {
             InfeasibilityReason::Certified(cert) => {
                 self.stats.num_certif += 1;
-                // The certificate was already verified by the LP solver itself (with
-                // floating point arithmetic); it is cross-checked here with exact
-                // integer arithmetic over the CP model.
+                // The certificate was already verified by the LP solver itself (with floating point arithmetic);
+                // it is cross-checked here with exact integer arithmetic over the CP model.
                 match self.solver.check_certificate(
                     cert.as_multipliers(),
                     domains,
@@ -663,28 +656,26 @@ impl Lp {
         }
     }
 
-    /// Decision level that LP mirrors.
-    /// Cannot be greater than the solver's level.
+    /// The decision level that the LP mirrors. It cannot be greater than the CP solver's level.
     fn lp_level(&self) -> DecLvl {
         self.trail.current_decision_level()
     }
 
-    /// Decision level at which the CP solver is currently at.
-    fn solver_lvl(&self) -> DecLvl {
+    /// Current decision level of the CP solver.
+    fn cp_level(&self) -> DecLvl {
         self.cp_decision_level.current_decision_level()
     }
 
     /// The level of the LP's next check, once its last check is finished:
-    /// one level deeper than the LP's, if the solver is deeper.
+    /// one level deeper than the LP's, if the CP solver is deeper.
     fn next_check_level(&self) -> DecLvl {
-        (self.lp_level() + 1).min(self.solver_lvl())
+        (self.lp_level() + 1).min(self.cp_level())
     }
 
-    /// Determines the deadline which an LP solver call must finish.
+    /// The deadline by which an LP solver call must finish.
     ///
-    /// Note that the deadline is expressed in a maximum number of pivots over the entire
-    /// lifetime of the reasoner.
-    fn lp_dealine(&self) -> aries_lp::Deadline {
+    /// Note that the deadline is expressed in a maximum number of pivots (or amount of work) over the entire lifetime of the reasoner.
+    fn lp_deadline(&self) -> aries_lp::Deadline {
         if self.options.work_credit_per_update > 0.0 {
             return aries_lp::Deadline::Work(self.total_work_credit.max(0.0) as u64);
         }
@@ -717,19 +708,19 @@ impl Theory for Lp {
         self.id
     }
 
-    fn propagate(&mut self, domains: &mut Domains) -> Result<(), Contradiction> {
+    fn propagate(&mut self, cp_doms: &mut Domains) -> Result<(), Contradiction> {
         if !self.options.propagation_active || !self.options.enable {
             return Ok(());
         }
 
         if self.options.work_credit_per_update > 0.0 {
-            self.grow_work_credit(domains);
+            self.grow_work_credit(cp_doms);
         }
         self.stats.num_propagate += 1;
 
-        // the domains in the CP solver. We are not allowed to operate on them but
-        // must instead operate on the domains as they were on the LP level.
-        let cp_domains = domains;
+        // `cp_doms` are the domains of the CP solver, at its current level.
+        // The LP is not allowed to operate on them but must instead
+        // operate on the domains as they were at the LP level (`lp_doms` below).
 
         // an unfinished check goes on at its own level
         let check_level = if self.unfinished_check {
@@ -741,19 +732,19 @@ impl Theory for Lp {
         // run a loop over the levels added to the LP up to the check's level, which ends with a single check there.
         loop {
             // mirror the domains of the LP level.
-            let domains = DomainsSnapshot::up_to(cp_domains, self.lp_level());
+            let lp_doms = DomainsSnapshot::up_to(cp_doms, self.lp_level());
 
             // Constraints registered with an already entailed cause are not triggered by any watch
-            self.apply_pending_bound_constrs(&domains)?;
+            self.apply_pending_bound_constrs(&lp_doms)?;
 
             // We process all the newly inferred literals since last propagation and
             // up to the current decision level.
             while let Some(&event) = self
-                .model_events
-                .pop_up_to(self.trail.current_decision_level(), cp_domains.trail())
+                .cp_events
+                .pop_up_to(self.trail.current_decision_level(), cp_doms.trail())
             {
                 let lit = event.new_literal();
-                debug_assert!(cp_domains.entailing_level(lit) <= self.lp_level());
+                debug_assert!(cp_doms.entailing_level(lit) <= self.lp_level());
 
                 // We first set the bounds associated with the active lit triggered by the newly inferred lit
                 let watchers: Vec<BoundConstraintId> = self.watches.watches_on(lit).collect(); // TODO: remove allocation
@@ -762,7 +753,7 @@ impl Theory for Lp {
 
                     // the fact that we got triggered means at least one literal became true.
                     // If they are all true we can proceed to enforce the bound
-                    let entailed = cause.iter().all(|l| domains.entails(l));
+                    let entailed = cause.iter().all(|l| lp_doms.entails(l));
                     if !entailed {
                         continue;
                     }
@@ -772,15 +763,15 @@ impl Theory for Lp {
                         BoundJustification::Trigger(watcher),
                         &mut self.trail,
                     ) {
-                        self.explain_infeasibility(&infeasible, &domains)?;
+                        self.explain_infeasibility(&infeasible, &lp_doms)?;
                     }
                 }
 
                 let var = event.affected_bound.variable();
 
-                // We update the bound of the corresponding variable of the lit in the lp solver (if there is one)
-                if let Some(&x_var) = self.memory_x_main.get(var) {
-                    // the bound holds because this very literal was inferred in the main model
+                // We update the bound of the corresponding variable of the lit in the LP (if there is one)
+                if let Some(&x_var) = self.solver.cp_to_lp.get(var) {
+                    // the bound holds because this very literal was inferred in the CP solver
                     let justification = BoundJustification::CpModel(lit);
                     let res =
                     // if we have is_plus, the constraint is of the form x <= b therefore it's an upper bound
@@ -793,7 +784,7 @@ impl Theory for Lp {
                     };
 
                     if let Err(infeasible) = res {
-                        self.explain_infeasibility(&infeasible, &domains)?;
+                        self.explain_infeasibility(&infeasible, &lp_doms)?;
                     }
                 }
             }
@@ -803,8 +794,8 @@ impl Theory for Lp {
                 continue;
             }
 
-            // check feasibility with a maximum number of pivot operation.
-            let feas_result = self.solver.check_feasibility(self.lp_dealine());
+            // check feasibility with a maximum number of pivot operations.
+            let feas_result = self.solver.check_feasibility(self.lp_deadline());
 
             match feas_result {
                 Ok(FeasibilityStatus::Feasible) => {
@@ -814,8 +805,8 @@ impl Theory for Lp {
                     self.stats.num_feasible += 1;
                 }
                 Ok(FeasibilityStatus::Infeasible(cause)) => {
-                    // infeasibility in the LP, compute a contraction and short-circuit
-                    self.explain_infeasibility(&cause, &domains)?;
+                    // infeasibility in the LP, compute a contradiction and short-circuit
+                    self.explain_infeasibility(&cause, &lp_doms)?;
                     // if we are here, it means we could not validate the infeasibility T_T
                     // TODO: right now we do nothing but we may want to take some measure
                     // to improve numerical stability or decrease the computational effort
@@ -838,8 +829,10 @@ impl Theory for Lp {
         }
     }
 
+    // The LP reasoner is only propagated at quiescence,
+    // i.e. once the other reasoners have inferred all they could in a round of propagation of the solver.
+    // Otherwise, the LP's contradictions would mostly preempt the ones that the other, cheaper reasoners find at the same node.
     fn propagate_at_quiescence_only(&self) -> bool {
-        // the LP's checks are costly, so it waits for the other reasoners to infer all they can
         true
     }
 
@@ -895,9 +888,8 @@ impl Backtrack for Lp {
         // track solver state
         self.cp_decision_level.restore_last();
 
-        // if the solver backtracked past the current LP level, we need to backtrack
-        // on it too.
-        if self.solver_lvl() < self.lp_level() {
+        // if the solver backtracked past the current LP level, we need to backtrack on it too.
+        if self.cp_level() < self.lp_level() {
             self.trail.restore_last_with(|lp_event| {
                 let _ = self.solver.set_bound(
                     lp_event.var,
@@ -917,7 +909,7 @@ impl Backtrack for Lp {
                 self.pending_bound_constrs.extend(self.bound_constrs.keys());
                 self.pending_bound_constrs_applied_at = None;
             }
-            debug_assert_eq!(self.solver_lvl(), self.lp_level());
+            debug_assert_eq!(self.cp_level(), self.lp_level());
             // an unfinished check at the undone level is dropped
             self.unfinished_check = false;
         }
@@ -959,8 +951,8 @@ mod tests {
         sparse_proportion: f32,
         seed: u64,
     ) -> (Lp, Domains) {
-        let mut lp_reasonner = Lp::default();
-        lp_reasonner.activate();
+        let mut lp_reasoner = Lp::default();
+        lp_reasoner.activate();
 
         let mut d = Domains::new();
 
@@ -991,10 +983,10 @@ mod tests {
 
             // println!("active var: {:?}, constraint: {:?}", active, sum);
 
-            lp_reasonner.add_cp_linear_leq_constraint(&sum, active, &d);
+            lp_reasoner.add_cp_linear_leq_constraint(&sum, active, &d);
         }
 
-        (lp_reasonner, d)
+        (lp_reasoner, d)
     }
 
     /// Adapted from testing.rs in cp reasoner
@@ -1006,7 +998,7 @@ mod tests {
     fn test_explanations(d: &Domains, lp: &mut Lp) {
         let mut decisions_rng = SmallRng::seed_from_u64(0);
         // function that returns a given number of decisions to be applied later
-        // it use the RNG above to drive its random choices
+        // it uses the RNG above to drive its random choices
         // new rng for local use
         let mut rng = SmallRng::seed_from_u64(0);
 
@@ -1042,7 +1034,7 @@ mod tests {
             }
             // propagate
             match lp.propagate(&mut d) {
-                Ok(()) => {} // Nothing to do if we do not have a contradiction as the lp reasoner can't infer new lit
+                Ok(()) => {} // no contradiction: nothing to check, as these tests only check the explanations of contradictions
                 Err(contradiction) => {
                     // propagation failure, check that the contradiction is a valid one
                     let explanation = match contradiction {
@@ -1055,7 +1047,7 @@ mod tests {
                     let mut d = d.clone();
                     d.reset();
                     // get the conjunction and shuffle it
-                    //note that we do not check minimality here
+                    // note that we do not check minimality here
                     let mut conjuncts = explanation.lits;
                     conjuncts.shuffle(&mut rng);
                     for &conjunct in &conjuncts {
@@ -1085,7 +1077,7 @@ mod tests {
     fn backtracking_single(d: &mut Domains, lp: &mut Lp) {
         let mut decisions_rng = SmallRng::seed_from_u64(0);
         // function that returns a given number of decisions to be applied later
-        // it use the RNG above to drive its random choices
+        // it uses the RNG above to drive its random choices
         // new rng for local use
         let mut rng = SmallRng::seed_from_u64(0);
 
@@ -1116,7 +1108,7 @@ mod tests {
             }
             // propagate
             match lp.propagate(d) {
-                Ok(()) => {} // Nothing to do if we do not have a contradiction as the lp reasoner can't infer new lit
+                Ok(()) => {} // no contradiction: nothing to check, as these tests only check the explanations of contradictions
                 Err(contradiction) => {
                     // propagation failure, check that the contradiction is a valid one
                     let explanation = match contradiction {
@@ -1130,7 +1122,7 @@ mod tests {
                     d.save_state();
 
                     // get the conjunction and shuffle it
-                    //note that we do not check minimality here
+                    // note that we do not check minimality here
                     let mut conjuncts = explanation.lits;
                     conjuncts.shuffle(&mut rng);
                     for &conjunct in &conjuncts {
@@ -1162,7 +1154,7 @@ mod tests {
         }
     }
 
-    /// A conflict that a binding took part in must be explained by that binding's literals.
+    /// A conflict that a bound constraint took part in must be explained by the literals of its trigger.
     ///
     /// Reporting an empty explanation instead would read as "infeasible whatever was decided", and
     /// the solver would conclude that the whole problem is unsatisfiable.
@@ -1196,9 +1188,9 @@ mod tests {
     }
 
     /// A bound-update trigger can restrict an LP variable that is mapped to a CP variable
-    /// (here through the -1 shortcut of `reify_sum`), without any counterpart event in the main model.
+    /// (here through the -1 shortcut of `reify_sum`), without any counterpart event in the CP solver.
     /// A conflict such a bound takes part in must be explained by the trigger's literals:
-    /// the main model alone does not entail the bound.
+    /// the CP solver alone does not entail the bound.
     #[test]
     fn test_mapped_var_bound_trigger_explains_conflict() {
         let mut d = Domains::new();
@@ -1228,7 +1220,7 @@ mod tests {
         assert!(expl.literals().contains(&c), "{:?}", expl.literals());
     }
 
-    /// Several bound updates may target the same LP variable, from triggers and from the main-model
+    /// Several bound updates may target the same LP variable, from triggers and from the CP solver's
     /// synchronization alike. Each restricting update is trailed with the previous value and
     /// justification of the bound, so backtracking must restore the exact prior state.
     #[test]
@@ -1271,7 +1263,7 @@ mod tests {
         d.restore_last();
         assert!(lp.solver == init_solver);
 
-        // a trigger interleaved with a synchronization from the main model
+        // a trigger interleaved with a synchronization from the CP solver
         d.save_state();
         lp.save_state();
         d.set(a, Cause::Decision).unwrap();
@@ -1283,8 +1275,8 @@ mod tests {
         assert!(lp.solver == init_solver);
     }
 
-    /// A bound pushed by a binding does not outlive the cause that justified it: backtracking past that cause releases the bound.
-    /// The binding itself of course stays registered, and pushes it again if its cause becomes entailed again.
+    /// A bound pushed by a bound constraint does not outlive the cause that justified it: backtracking past that cause releases the bound.
+    /// The bound constraint itself of course stays registered, and pushes it again if its cause becomes entailed again.
     #[test]
     fn test_aux_var_bound_is_released_after_backtrack() {
         let mut d = Domains::new();
@@ -1313,11 +1305,11 @@ mod tests {
 
         assert!(
             lp.propagate(&mut d).is_ok(),
-            "the bindings no longer hold, so the columns should be free again"
+            "the bound constraints no longer hold, so the columns should be free again"
         );
     }
 
-    /// A binding registered when its cause is already entailed pushes its bound above the level of that cause.
+    /// A bound constraint registered when its cause is already entailed pushes its bound above the level of that cause.
     /// Backtracking to in-between releases the bound while the cause still holds, so it has to be pushed again, or there will be no watch to fire it.
     #[test]
     fn test_aux_var_bound_is_repushed_after_backtrack() {
@@ -1334,7 +1326,7 @@ mod tests {
         // `-a - b + 1 <= 0`
         lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
 
-        // level 1: the causes of both bindings become entailed here
+        // level 1: the causes of both bound constraints become entailed here
         d.save_state();
         lp.save_state();
         d.set(p.leq(0), Cause::Decision).unwrap();
@@ -1345,7 +1337,7 @@ mod tests {
         lp.save_state();
         d.set(unrelated.leq(0), Cause::Decision).unwrap();
 
-        // level 3: the bindings are only registered now, long after their causes started holding
+        // level 3: the bound constraints are only registered now, long after their causes started holding
         d.save_state();
         lp.save_state();
 
@@ -1363,7 +1355,7 @@ mod tests {
         );
     }
 
-    /// A binding does not apply while its scope is unknown, and applies once it becomes entailed —
+    /// A bound constraint does not apply while its scope is unknown, and applies once it becomes entailed —
     /// even though the event is then on the scope rather than on the trigger.
     #[test]
     fn test_aux_binding_scope() {
@@ -1389,7 +1381,7 @@ mod tests {
         d.set(q.leq(0), Cause::Decision).unwrap();
         assert!(
             lp.propagate(&mut d).is_ok(),
-            "the second binding is out of scope, so its column is still free"
+            "the second bound constraint is out of scope, so its column is still free"
         );
 
         d.save_state();
