@@ -16,8 +16,6 @@ use crate::{
     },
 };
 
-use itertools::Itertools;
-
 /// How the current value of a bound was established, i.e. what justifies it in an explanation.
 ///
 /// It is stored with the bound in [`IntBounds`] whenever the bound is updated, and restored with it on backtrack.
@@ -325,14 +323,15 @@ impl Solver {
 
     /// Validates a certificate of infeasibility, with exact integer arithmetic.
     ///
-    /// Returns None if the certificate isn't valid, otherwise the explanation of the infeasibility.
+    /// Returns None if the certificate isn't valid, otherwise the explanation of the infeasibility,
+    /// with the side of the certificate's equation that the bounds violate: the coefficients of a sum `<= 0` whose minimum is above 0.
     pub fn check_certificate(
         &self,
         cert: &[f64],
         domains: &DomainsSnapshot,
         stats: &mut Stats,
         bc_store: &BoundConstraintsStore,
-    ) -> Option<Explanation> {
+    ) -> Option<(Vec<i128>, Explanation)> {
         debug_assert_eq!(cert.len(), self.constraints.len());
         let cert_i128 = Solver::convert_certificate_i128(cert);
 
@@ -343,14 +342,15 @@ impl Solver {
         };
 
         // The certificate proves the infeasibility if 0 is out of the range [min, max] of the sum.
-        if max_lin_sum < 0 {
-            let opposite = lin_sum.iter().map(|&coef| -coef).collect_vec();
-            return Some(self.explain_leq(&opposite, domains, bc_store));
-        }
-        if min_lin_sum > 0 {
-            return Some(self.explain_leq(&lin_sum, domains, bc_store));
-        }
-        None
+        let violated = if max_lin_sum < 0 {
+            lin_sum.iter().map(|&coef| -coef).collect::<Vec<_>>()
+        } else if min_lin_sum > 0 {
+            lin_sum
+        } else {
+            return None;
+        };
+        let explanation = self.explain_leq(&violated, domains, bc_store);
+        Some((violated, explanation))
     }
 
     /// Explains why the current bounds of the LP violate `sum_j lin_sum[j] * x_j <= 0`,
@@ -376,8 +376,6 @@ impl Solver {
         domains: &DomainsSnapshot,
         bc_store: &BoundConstraintsStore,
     ) -> Explanation {
-        let mut explanation = Explanation::new();
-
         // The terms of the sum, each with the bound of its variable that minimizes it, and the justification of that bound.
         let terms = lin_sum
             .iter()
@@ -392,6 +390,21 @@ impl Solver {
                 };
                 (idx, coef, bound, justification)
             });
+        self.explain_violation(terms, 0, domains, bc_store)
+    }
+
+    /// Explains why `sum_j a_j x_j + cst <= 0` is violated, i.e. why `sum_j a_j x_j` is above `-cst`.
+    /// Each term is given as `(j, a_j, bound, justification)`, where `bound` is the bound of `x_j` that minimizes `a_j x_j`.
+    ///
+    /// The literals are chosen from the justifications as described for [`Self::explain_leq`].
+    pub(super) fn explain_violation(
+        &self,
+        terms: impl IntoIterator<Item = (usize, i128, LongCst, BoundJustification)>,
+        cst: i128,
+        domains: &DomainsSnapshot,
+        bc_store: &BoundConstraintsStore,
+    ) -> Explanation {
+        let mut explanation = Explanation::new();
 
         if !self.is_explanation_refined {
             for (_, _, _, justification) in terms {
@@ -400,10 +413,10 @@ impl Solver {
             return explanation;
         }
 
-        // We always explain a contradiction, i.e. lower bounds summing to *strictly* more than 0,
+        // We always explain a contradiction, i.e. lower bounds summing to *strictly* more than `-cst`,
         // so the budget is raised by one to match the non-strict comparisons used below.
         // Same trick as in [`crate::reasoners::cp::linear::explain`].
-        let mut ub = 1;
+        let mut ub = 1 - cst;
 
         let mut culprits = BinaryHeap::new();
         // The terms whose bound was pushed by a trigger, with how much that bound raises the sum above the term's value

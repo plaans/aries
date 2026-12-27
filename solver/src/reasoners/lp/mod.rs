@@ -31,6 +31,13 @@ This, however, is generally a good trade-off: if the subtree that could be cut i
 will eventually get enough budget to prune it (just with some delay), while if the tree is small,
 the CP solver will close with limited time lost on the LP solver.
 
+Optionally (see [`LpOptions::learned_rows`]), the reasoner learns from each validated certificate of infeasibility:
+the certificate's multipliers combine the LP constraints into an equation that holds in every state,
+whose side that the infeasibility violated is kept as a learned constraint (see the `learned` module).
+The learned constraints are checked at every propagation, in the current state of the CP solver and without the simplex:
+a violated one gives a contradiction,
+and the bound constraints that would violate one are deactivated (the last unset literal of their trigger is set false).
+
 > **Important:** This reasoner is **disabled by default**.
 > To enable it, set the environment variable **`ARIES_LP_ENABLE=true`** or overwrite the EnvParam [`LP_ENABLE`] using [`EnvParam::set()`].
 
@@ -38,6 +45,7 @@ the CP solver will close with limited time lost on the LP solver.
 */
 
 mod explanation_utils;
+mod learned;
 mod solver;
 mod store;
 mod sum;
@@ -49,6 +57,7 @@ use std::collections::HashMap;
 use aries_env_param::EnvParam;
 #[allow(unused_imports)]
 use itertools::Itertools;
+use learned::LearnedConstraints;
 use solver::{BoundJustification, Solver};
 use store::BoundConstraintsStore;
 
@@ -106,6 +115,15 @@ pub struct LpOptions {
     ///
     /// The default value is controlled by [`LP_MAX_WORK_CREDIT`].
     pub max_work_credit: f64,
+    /// If true, a constraint is learned from each validated certificate of infeasibility (see the module doc).
+    ///
+    /// The default value is controlled by [`LP_LEARNED_ROWS`].
+    pub learned_rows: bool,
+    /// Would-be learned constraints from certificates involving more terms aren't learned (but their contradictions are still reported).
+    /// The idea is to avoid the constraints that are too costly to check and to explain (both scan all their terms).
+    ///
+    /// The default value is controlled by [`LP_LEARNED_MAX_TERMS`].
+    pub learned_max_terms: usize,
 }
 
 impl Default for LpOptions {
@@ -118,6 +136,8 @@ impl Default for LpOptions {
             adaptive_perturbations_after_pivots: LP_ADAPTIVE_AFTER_PIVOTS.get(),
             work_credit_per_update: LP_WORK_CREDIT_PER_UPDATE.get(),
             max_work_credit: LP_MAX_WORK_CREDIT.get(),
+            learned_rows: LP_LEARNED_ROWS.get(),
+            learned_max_terms: LP_LEARNED_MAX_TERMS.get(),
         }
     }
 }
@@ -145,6 +165,12 @@ pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WO
 
 /// Maximum work credit kept for later checks (see [`LpOptions::max_work_credit`]).
 pub static LP_MAX_WORK_CREDIT: EnvParam<f64> = EnvParam::new("ARIES_LP_MAX_WORK_CREDIT", "inf");
+
+/// Whether constraints are learned from the certificates of infeasibility (see [`LpOptions::learned_rows`]).
+pub static LP_LEARNED_ROWS: EnvParam<bool> = EnvParam::new("ARIES_LP_LEARNED_ROWS", "false");
+
+/// Maximum number of terms in certificates used to learn constraints (see [`LpOptions::learned_max_terms`]).
+pub static LP_LEARNED_MAX_TERMS: EnvParam<usize> = EnvParam::new("ARIES_LP_LEARNED_MAX_TERMS", "2000");
 
 /// An upper or lower bound constraint on a single LP variable.
 #[derive(Debug, Clone, Copy)]
@@ -268,6 +294,16 @@ pub struct Lp {
     solver: Solver,
     /// The bound constraints, with the watches on their triggers.
     bound_constrs: BoundConstraintsStore,
+    /// The constraints learned from the infeasibility certificates, for theory propagation at the CP solver's level
+    /// (when [`LpOptions::learned_rows`] is set).
+    /// Without them, a certificate only gives the clause of its contradiction as an explanation,
+    /// which covers just one, weak combination of literals to forbid.
+    /// This can lead the search to re-enter the same infeasible region repeatedly,
+    /// through other combinations of literals, which will be repeatedly refuted.
+    /// "Learning" the constraints from infeasibility certificates allows us to catch this early:
+    /// the learned constraints detect every state of the region (one of them is violated there),
+    /// and set (propagate) as false the literals that would lead into the region.
+    learned: LearnedConstraints,
     /// Associates linear sums with their reification variable in the LP.
     /// The sums are normalized: their terms are sorted, and those sharing a variable are merged.
     ///
@@ -327,6 +363,7 @@ impl Lp {
             ),
 
             bound_constrs: Default::default(),
+            learned: LearnedConstraints::new(options.learned_max_terms),
 
             reifications: HashMap::new(),
 
@@ -506,6 +543,11 @@ impl Lp {
         let domains = DomainsSnapshot::up_to(domains, self.lp_level());
         let at_root = self.cp_level() == DecLvl::ROOT;
         self.bound_constrs.add(trigger, bound_update, &domains, at_root);
+
+        // A new bound constraint can tighten a bound in the learned constraints (when its trigger already holds)
+        // or become a threat to them, with no event to make them pending.
+        // Thus they're all marked pending so that they are all checked on the next propagation.
+        self.learned.mark_pending_all();
     }
 
     /// Applies the bound constraints whose cause was already entailed when they were registered.
@@ -582,6 +624,8 @@ impl Lp {
     /// This may fail when 1) the LP's output was erroneous or 2) our conversion into integers lost some precision and invalidated the certificate.
     ///
     /// In both cases (which should be exceptional), we ignore the infeasibility and report that there is nothing to see.
+    ///
+    /// A validated certificate is also learned, if [`LpOptions::learned_rows`] is set (see [`LearnedConstraints`]).
     fn explain_infeasibility(
         &mut self,
         cause: &InfeasibilityReason,
@@ -598,8 +642,11 @@ impl Lp {
                     &mut self.stats,
                     &self.bound_constrs,
                 ) {
-                    Some(explanation) => {
+                    Some((violated, explanation)) => {
                         self.stats.num_val_certif += 1;
+                        if self.options.learned_rows {
+                            self.learned.learn(&violated, &self.solver);
+                        }
                         explanation
                     }
                     None => {
@@ -673,6 +720,18 @@ impl Theory for Lp {
 
     fn propagate(&mut self, cp_doms: &mut Domains) -> Result<(), Contradiction> {
         if !self.options.enabled {
+            return Ok(());
+        }
+
+        // theory propagation:
+        // propagate the constraints learned from the past certificates, at the CP solver's level and before the LP
+        if self
+            .learned
+            .propagate(cp_doms, self.identity(), &self.solver, &self.bound_constrs)?
+        {
+            // Not required, but cheaper:
+            // the solver will propagate the literals set and call us again on the propagation loop's next iteration,
+            // so we avoid synchronizing the LP on a state that is about to change anyway.
             return Ok(());
         }
 
@@ -755,22 +814,29 @@ impl Theory for Lp {
         }
     }
 
-    // The LP reasoner is only propagated at quiescence,
+    // The LP reasoner (its learned constraints included) is only propagated at quiescence,
     // i.e. once the other reasoners have inferred all they could in a round of propagation of the solver.
     // Otherwise, the LP's contradictions would mostly preempt the ones that the other, cheaper reasoners find at the same node.
     fn propagate_at_quiescence_only(&self) -> bool {
         true
     }
 
-    // Should not be called as this reasoner never infers new lit, it only gives contradictions
+    // Only the literals set by the learned constraints are explained: the LP itself only gives contradictions
     fn explain(
         &mut self,
-        _literal: Lit,
-        _context: InferenceCause,
-        _state: &DomainsSnapshot,
-        _out_explanation: &mut Explanation,
+        literal: Lit,
+        context: InferenceCause,
+        state: &DomainsSnapshot,
+        out_explanation: &mut Explanation,
     ) {
-        unreachable!()
+        self.learned.explain_deactivation(
+            literal,
+            context.payload,
+            state,
+            out_explanation,
+            &self.solver,
+            &self.bound_constrs,
+        );
     }
 
     fn print_stats(&self) {
@@ -786,6 +852,9 @@ impl Theory for Lp {
             println!("# pivots: {}", self.solver.lp.solver_stats().num_pivots);
             println!("# timeouts: {}", self.stats.num_check_timeouts);
             println!("# unstable: {}", self.stats.num_unstable);
+            if self.options.learned_rows {
+                self.learned.print_stats();
+            }
         } else {
             println!("DISABLED");
         }
@@ -813,6 +882,8 @@ impl Backtrack for Lp {
     fn restore_last(&mut self) {
         // track solver state
         self.cp_decision_level.restore_last();
+
+        self.learned.backtrack_to(self.cp_level());
 
         // if the solver backtracked past the current LP level, we need to backtrack on it too.
         if self.cp_level() < self.lp_level() {
@@ -958,7 +1029,7 @@ mod tests {
                     // propagation failure, check that the contradiction is a valid one
                     let explanation = match contradiction {
                         Contradiction::Explanation(expl) => expl,
-                        Contradiction::InvalidUpdate(_) => unreachable!(), // Unreachable branch as our lp never returns InvalidUpdate
+                        Contradiction::InvalidUpdate(_) => unreachable!(), // Unreachable branch as only learned rows (off here) set literals
                     };
 
                     nb_explanation += 1;
@@ -1043,7 +1114,7 @@ mod tests {
                     // propagation failure, check that the contradiction is a valid one
                     let explanation = match contradiction {
                         Contradiction::Explanation(expl) => expl,
-                        Contradiction::InvalidUpdate(_) => unreachable!(), // Unreachable branch as our lp never returns InvalidUpdate
+                        Contradiction::InvalidUpdate(_) => unreachable!(), // Unreachable branch as only learned rows (off here) set literals
                     };
                     lp.restore_last();
                     lp.save_state();
@@ -1426,5 +1497,70 @@ mod tests {
             lp.propagate(&mut d).is_err(),
             "a bound justified at the root must not be undone by a backtrack"
         );
+    }
+
+    /// The constraint learned from a certificate that `p <= -1 & q <= -1` is infeasible is kept after a backtrack.
+    /// When `p <= -1` is set again, it sets `q >= 0`.
+    /// When `p <= -1` and `q <= -1` are both set again, it gives the contradiction itself, before the simplex runs.
+    #[test]
+    fn test_past_certificate_reused() {
+        let mut d = Domains::new();
+        let p = d.new_var(-5, 5);
+        let q = d.new_var(-5, 5);
+
+        let mut lp = Lp::default();
+        lp.options.learned_rows = true;
+        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+
+        let aux_a = lp.create_auxiliary_variable(0, 1);
+        let aux_b = lp.create_auxiliary_variable(0, 1);
+        lp.enable();
+        // `-a - b + 1 <= 0`
+        lp.add_linear_leq_constraint(vec![(aux_a, -1), (aux_b, -1)], 1, Lit::TRUE, &d);
+        lp.add_bound_update_trigger(p.leq(-1).into(), BoundRestriction::leq(aux_a, 0), &d);
+        lp.add_bound_update_trigger(q.leq(-1).into(), BoundRestriction::leq(aux_b, 0), &d);
+
+        // the LP gives a certificate that `p <= -1 & q <= -1` is infeasible
+        d.save_state();
+        lp.save_state();
+        d.set(p.leq(-1), Cause::Decision).unwrap();
+        d.set(q.leq(-1), Cause::Decision).unwrap();
+        assert!(lp.propagate(&mut d).is_err());
+        assert_eq!(lp.learned.num_constrs(), 1);
+        lp.restore_last();
+        d.restore_last();
+
+        d.save_state();
+        lp.save_state();
+        d.set(p.leq(-1), Cause::Decision).unwrap();
+        assert!(lp.propagate(&mut d).is_ok());
+        assert!(d.entails(q.geq(0)));
+
+        // explained by `p <= -1`, as is any weaker literal (the solver may ask for one)
+        let cause = d
+            .get_event(d.implying_event(q.geq(0)).unwrap())
+            .cause
+            .as_external_inference()
+            .unwrap();
+        assert_eq!(cause.writer, ReasonerId::Lp);
+        for l in [q.geq(0), q.geq(-3)] {
+            let mut expl = Explanation::new();
+            lp.explain(l, cause, &DomainsSnapshot::preceding(&d, q.geq(0)), &mut expl);
+            assert_eq!(expl.literals(), &[p.leq(-1)]);
+        }
+        lp.restore_last();
+        d.restore_last();
+
+        // (the learned constraint is checked before the LP)
+        d.save_state();
+        lp.save_state();
+        d.set(p.leq(-1), Cause::Decision).unwrap();
+        d.set(q.leq(-1), Cause::Decision).unwrap();
+        let Err(Contradiction::Explanation(expl)) = lp.propagate(&mut d) else {
+            panic!("a constraint learned from the certificate is violated");
+        };
+        assert!(expl.literals().contains(&p.leq(-1)), "{:?}", expl.literals());
+        assert!(expl.literals().contains(&q.leq(-1)), "{:?}", expl.literals());
+        assert_eq!(lp.learned.num_contradictions, 1);
     }
 }

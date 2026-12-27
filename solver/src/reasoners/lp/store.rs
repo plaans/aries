@@ -1,10 +1,12 @@
 //! The bound constraints of the LP reasoner, with the watches on their triggers and the ones waiting to be applied.
 
+use aries_lp::prelude::Bound;
+
 use crate::backtrack::DecLvl;
 use crate::collections::ref_store::RefVec;
-use crate::core::Lit;
 use crate::core::literals::{Conjunction, Watches};
 use crate::core::views::Dom;
+use crate::core::{Lit, LongCst};
 
 use super::{BoundConstraintId, BoundRestriction};
 
@@ -14,6 +16,9 @@ use super::{BoundConstraintId, BoundRestriction};
 pub(super) struct BoundConstraintsStore {
     /// The bound constraints, by identifier.
     constrs: RefVec<BoundConstraintId, (Conjunction, BoundRestriction)>,
+    /// For each LP variable, the bound constraints on its upper bound (index 0) and on its lower bound (index 1),
+    /// each with its bound, sorted by tightest bound first (equal bounds stay in the order they were added).
+    by_var: Vec<[Vec<(LongCst, BoundConstraintId)>; 2]>,
     /// The watches on the literals of the triggers.
     watches: Watches<BoundConstraintId>,
     /// The constraints whose trigger was already entailed when they were added,
@@ -54,6 +59,38 @@ impl BoundConstraintsStore {
         }
         let actual_id = self.constrs.push((trigger, bound_update));
         debug_assert!(id == actual_id);
+
+        let var = bound_update.var.idx();
+        if self.by_var.len() <= var {
+            self.by_var.resize(var + 1, Default::default());
+        }
+        // inserted to preserve the order (tightest bound first)
+        let constrs = match bound_update.bound {
+            Bound::Upper => &mut self.by_var[var][0],
+            Bound::Lower => &mut self.by_var[var][1],
+        };
+        let pos = constrs.partition_point(|&(val, _)| match bound_update.bound {
+            Bound::Upper => val <= bound_update.val,
+            Bound::Lower => val >= bound_update.val,
+        });
+        constrs.insert(pos, (bound_update.val, id));
+    }
+
+    /// The bound constraints on the bound `bound` of the LP variable `var`, with their bound value,
+    /// sorted by tightest bound first.
+    pub(super) fn constrs_on(&self, var: usize, bound: Bound) -> &[(LongCst, BoundConstraintId)] {
+        let Some(constrs) = self.by_var.get(var) else {
+            return &[];
+        };
+        match bound {
+            Bound::Upper => &constrs[0],
+            Bound::Lower => &constrs[1],
+        }
+    }
+
+    /// The constraints watching `lit`, i.e. with a literal of their trigger that `lit` entails.
+    pub(super) fn watches_on(&self, lit: Lit) -> impl Iterator<Item = BoundConstraintId> {
+        self.watches.watches_on(lit)
     }
 
     /// The constraints watching `lit` whose trigger is entailed in `domains`.
