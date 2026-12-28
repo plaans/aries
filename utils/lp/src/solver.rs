@@ -778,7 +778,8 @@ impl Solver {
                 return Err(Error::Timeout);
             }
 
-            if iter % 1000 == 0 {
+            // (the scan of all variables only serves the log)
+            if iter % 1000 == 0 && log::log_enabled!(log::Level::Debug) {
                 let (num_vars, infeasibility) = self.calc_dual_infeasibility();
                 log::debug!(
                     "optimize iter {}: obj.: {}, non-optimal coeffs: {} ({})",
@@ -848,7 +849,8 @@ impl Solver {
                 return Err(Error::Timeout);
             }
 
-            if iter % 1000 == 0 {
+            // (the scan of all basic variables only serves the log)
+            if iter % 1000 == 0 && log::log_enabled!(log::Level::Debug) {
                 let (num_vars, infeasibility) = self.calc_primal_infeasibility();
                 log::debug!(
                     "restore feasibility iter {}: {}: {}, infeas. vars: {} ({})",
