@@ -16,9 +16,10 @@ In many problems, the LP relaxation can detect early that entire subtrees are in
 However, solving the LP (even just for feasibility) is typically much slower than a typical propagation,
 and may slow down the solver a lot (sometimes for no benefit).
 To limit the downsides (while keeping the upsides), the LP reasoner operates on a computational budget,
-expressed as a number of pivot operations per decision of the solver.
-Each time a decision is made (as witnessed by a save_state call), the LP is given an additional allowance of pivots.
-When this allowance is small, the LP checker might not be able to provide a conclusion on the feasibility of the LP.
+expressed as an amount of work of the simplex per bound update of the solver (see [`LpOptions::work_credit_per_update`]).
+Each bound update gives the LP an additional work credit, which it spends in its checks,
+at most [`LpOptions::max_work_per_propagation`] in each propagation.
+When this credit is small, the LP checker might not be able to provide a conclusion on the feasibility of the LP.
 When that is the case, the LP will not be updated when the solver takes a new decision and the next propagate will
 keep trying to determine feasibility at the previous level.
 It is only when the simplex establishes feasibility of a given decision level that the LP will proceed to the next, in its next propagation.
@@ -26,7 +27,7 @@ The LP only propagates at quiescence, once the other reasoners infer nothing, an
 Optionally (see [`LpOptions::conflict_window`]), it only checks a node below the root once the solver has made enough
 conflicts under it, and then only while the solver is deeper than usual below it.
 
-As a consequence, the LP solver has a budget that is proportional to the number of decisions.
+As a consequence, the LP solver has a budget that is proportional to the number of bound updates.
 Hence the LP is typically lagging behind the CP solver, and may detect unsatisfiability of a subtree that
 the CP solver has already spent many decisions/conflicts in.
 This, however, is generally a good trade-off: if the subtree that could be cut is very large, the LP
@@ -89,11 +90,6 @@ pub struct LpOptions {
     pub enabled: bool,
     /// If true, explanations are refined: minimized as in [`crate::reasoners::cp::linear`]
     pub is_explanation_refined: bool,
-    /// Number of pivots allowed for each decision.
-    ///
-    /// The default value is controlled by [`LP_PIVOTS_PER_DECISION`].
-    /// The best value is very problem-dependent and the default is typically very small (~0.1).
-    pub pivots_per_decision: f64,
     /// If set, the anti-degeneracy perturbations of the simplex adapt during long feasibility checks:
     /// once a check has made that many dual pivots, they grow when its pivots are often degenerate
     /// (see [`aries_lp::SimplexOptions::adaptive_perturbations_after`]).
@@ -101,18 +97,24 @@ pub struct LpOptions {
     ///
     /// The default value is controlled by [`LP_ADAPTIVE_PERTURB_AFTER`].
     pub adaptive_perturbations_after: Option<u64>,
-    /// If positive, the simplex is limited by a work credit instead of the pivots: the credit grows by this much
-    /// work (see [`aries_lp::Deadline::Work`]) for each bound update in the solver, and the checks spend it.
+    /// The simplex is limited by a work credit, which grows by this much work (see [`aries_lp::Deadline::Work`])
+    /// for each bound update in the solver, and which the checks spend.
     /// Unused credit is kept for later checks, but each propagation spends at most [`Self::max_work_per_propagation`].
     ///
+    /// With 0, the simplex does no work: only the checks that need no pivots conclude.
+    /// With `INFINITY`, the work of each propagation is the only limit.
+    /// (To disable the LP, see [`Self::enabled`].)
+    ///
     /// The default value is controlled by [`LP_WORK_CREDIT_PER_UPDATE`].
+    /// The best value is very problem-dependent.
     pub work_credit_per_update: f64,
-    /// Maximum work of the simplex in a single propagation, when it is limited by a work credit
-    /// (see [`Self::work_credit_per_update`]). A check that needs more goes on in the next propagations.
+    /// Maximum work of the simplex in a single propagation (see [`Self::work_credit_per_update`]).
+    /// A check that needs more goes on in the next propagations.
     /// The idea is that a long check does not stall the CP solver, even when the LP has saved much credit.
+    /// With `INFINITY`, the work credit is the only limit.
     ///
     /// The default value is controlled by [`LP_MAX_WORK_PER_PROPAGATION`].
-    pub max_work_per_propagation: u64,
+    pub max_work_per_propagation: f64,
     /// If true, a constraint is learned from each validated certificate of infeasibility (see the module doc).
     ///
     /// The default value is controlled by [`LP_LEARNED_ROWS`].
@@ -138,7 +140,6 @@ impl Default for LpOptions {
         Self {
             enabled: LP_ENABLE.get(),
             is_explanation_refined: true,
-            pivots_per_decision: LP_PIVOTS_PER_DECISION.get(),
             adaptive_perturbations_after: u64::try_from(LP_ADAPTIVE_PERTURB_AFTER.get()).ok(),
             work_credit_per_update: LP_WORK_CREDIT_PER_UPDATE.get(),
             max_work_per_propagation: LP_MAX_WORK_PER_PROPAGATION.get(),
@@ -155,21 +156,17 @@ impl Default for LpOptions {
 /// or within the code with: `LP_ENABLE.set(true/false)`
 pub static LP_ENABLE: EnvParam<bool> = EnvParam::new("ARIES_LP_ENABLE", "false");
 
-/// Default number of pivots per decision.
-pub static LP_PIVOTS_PER_DECISION: EnvParam<f64> = EnvParam::new("ARIES_LP_PIVOTS_PER_DECISION", "0.1");
-
-/// Number of initially allowed pivots, before any decision is taken.
-pub static LP_INITIALLY_ALLOWED_PIVOTS: EnvParam<f64> = EnvParam::new("ARIES_LP_INITIALLY_ALLOWED_PIVOTS", "0");
-
 /// After how many dual pivots of a check the simplex's perturbations adapt
 /// (see [`LpOptions::adaptive_perturbations_after`]); a negative value disables it.
 pub static LP_ADAPTIVE_PERTURB_AFTER: EnvParam<i64> = EnvParam::new("ARIES_LP_ADAPTIVE_PERTURB_AFTER", "-1");
 
-/// Work credit of the simplex per bound update in the solver (see [`LpOptions::work_credit_per_update`]); 0 disables it.
-pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WORK_CREDIT_PER_UPDATE", "0");
+/// Work credit of the simplex per bound update in the solver (see [`LpOptions::work_credit_per_update`]);
+/// 0 allows no simplex work, and `inf` leaves only the limit of each propagation.
+pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WORK_CREDIT_PER_UPDATE", "15");
 
-/// Maximum work of the simplex in a single propagation (see [`LpOptions::max_work_per_propagation`]).
-pub static LP_MAX_WORK_PER_PROPAGATION: EnvParam<u64> = EnvParam::new("ARIES_LP_MAX_WORK_PER_PROPAGATION", "10000000");
+/// Maximum work of the simplex in a single propagation (see [`LpOptions::max_work_per_propagation`]);
+/// `inf` leaves only the current work credit.
+pub static LP_MAX_WORK_PER_PROPAGATION: EnvParam<f64> = EnvParam::new("ARIES_LP_MAX_WORK_PER_PROPAGATION", "10000000");
 
 /// Whether constraints are learned from the certificates of infeasibility (see [`LpOptions::learned_rows`]).
 pub static LP_LEARNED_ROWS: EnvParam<bool> = EnvParam::new("ARIES_LP_LEARNED_ROWS", "false");
@@ -254,7 +251,7 @@ struct Stats {
     num_overflow: usize,
     /// Number of contradictions (proven infeasibilities)
     num_contradictions: usize,
-    /// Number of checks that ran out of pivots (or work)
+    /// Number of checks that ran out of work
     num_check_timeouts: usize,
     /// Number of times the LP reported a numerical instability error.
     num_unstable: usize,
@@ -347,20 +344,14 @@ pub struct Lp {
     stats: Stats,
     /// Contains all the customizable options for the reasoner
     options: LpOptions,
-    /// Total number of pivots allowed for this reasoner (since its start).
-    /// This is used to bound the effort of the simplex solver.
-    ///
-    /// It is incremented by [`LpOptions::pivots_per_decision`] on each decision (we assume 1 decision per save_state call)
-    ///
-    /// Setting this `INFINITY` will remove any limit on the pivots (useful for testing).
-    /// Setting it `-INFINITY` will disallow any pivot operation.
-    total_allowed_pivots: f64,
     /// Total work credit of the simplex since its start, spent or not
     /// (see [`LpOptions::work_credit_per_update`]).
+    ///
+    /// Setting it to `INFINITY` leaves only the limit of each propagation on the work (useful for testing).
     total_work_credit: f64,
     /// Number of events pushed on the solver's trail when the work credit last grew.
     num_credited_updates: u64,
-    /// Whether the last check ended without a conclusion (out of pivots or work, or numerically unstable).
+    /// Whether the last check ended without a conclusion (out of work, or numerically unstable).
     /// Such a check goes on at the same level in the next propagation, while after a finished check,
     /// the next one may be one level deeper (see [`Self::level_to_check`]).
     unfinished_check: bool,
@@ -400,7 +391,6 @@ impl Lp {
             stats: Stats::new(),
 
             options,
-            total_allowed_pivots: LP_INITIALLY_ALLOWED_PIVOTS.get(),
             total_work_credit: 0.0,
             num_credited_updates: 0,
             unfinished_check: false,
@@ -725,29 +715,23 @@ impl Lp {
 
     /// The deadline by which an LP solver call must finish.
     ///
-    /// Note that the deadline is expressed in a maximum number of pivots (or amount of work) over the entire lifetime of the reasoner.
+    /// Note that the deadline is expressed in a maximum amount of work over the entire lifetime of the reasoner.
     fn lp_deadline(&self) -> aries_lp::Deadline {
-        if self.options.work_credit_per_update > 0.0 {
-            let work = self.solver.lp.solver_stats().work();
-            let max_work = work.saturating_add(self.options.max_work_per_propagation);
-            return aries_lp::Deadline::Work((self.total_work_credit as u64).min(max_work));
-        }
-        let max_pivots = if self.total_allowed_pivots == f64::INFINITY {
-            usize::MAX
-        } else if self.total_allowed_pivots <= 0.0 {
-            0
-        } else {
-            self.total_allowed_pivots.floor() as usize
-        };
-        aries_lp::Deadline::NumPivots(max_pivots)
+        let work = self.solver.lp.solver_stats().work();
+        // (an infinite limit or credit converts to `u64::MAX`)
+        let max_work = work.saturating_add(self.options.max_work_per_propagation as u64);
+        aries_lp::Deadline::Work((self.total_work_credit as u64).min(max_work))
     }
 
     /// Grows the work credit by [`LpOptions::work_credit_per_update`] for each bound update since the last call.
     fn grow_work_credit(&mut self, domains: &Domains) {
         let num_updates = domains.trail().num_total_events();
-        self.total_work_credit +=
-            self.options.work_credit_per_update * (num_updates - self.num_credited_updates) as f64;
-        self.num_credited_updates = num_updates;
+        // (skipped without new updates, as an infinite credit per update times 0 is NaN)
+        if num_updates > self.num_credited_updates {
+            self.total_work_credit +=
+                self.options.work_credit_per_update * (num_updates - self.num_credited_updates) as f64;
+            self.num_credited_updates = num_updates;
+        }
     }
 }
 
@@ -773,9 +757,7 @@ impl Theory for Lp {
             return Ok(());
         }
 
-        if self.options.work_credit_per_update > 0.0 {
-            self.grow_work_credit(cp_doms);
-        }
+        self.grow_work_credit(cp_doms);
 
         // `cp_doms` are the domains of the CP solver, at its current level.
         // The LP is not allowed to operate on them but must instead
@@ -816,7 +798,7 @@ impl Theory for Lp {
                 continue;
             }
 
-            // check feasibility with a maximum number of pivot operations.
+            // check feasibility with a maximum amount of work.
             let feas_result = self.solver.check_feasibility(self.lp_deadline());
 
             match feas_result {
@@ -924,9 +906,6 @@ impl Theory for Lp {
 
 impl Backtrack for Lp {
     fn save_state(&mut self) -> DecLvl {
-        // bump number of allowed pivots
-        self.total_allowed_pivots += self.options.pivots_per_decision;
-
         // track solver level
         let level = self.cp_decision_level.save_state();
 
@@ -975,8 +954,6 @@ impl Backtrack for Lp {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
-    use std::f64;
-
     use rand::{
         Rng, SeedableRng,
         rngs::SmallRng,
@@ -1008,7 +985,7 @@ mod tests {
         seed: u64,
     ) -> (Lp, Domains) {
         let mut lp_reasoner = Lp::default();
-        lp_reasoner.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp_reasoner.total_work_credit = f64::INFINITY; // unlimited work credit
         lp_reasoner.enable();
 
         let mut d = Domains::new();
@@ -1218,7 +1195,7 @@ mod tests {
         for seed in 0..n {
             println!("seed: {seed}");
             let (mut lp, mut d) = gen_filled_lp_domain(30, 30, -100, 100, 0.1, seed);
-            lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+            lp.total_work_credit = f64::INFINITY; // unlimited work credit
             backtracking_single(&mut d, &mut lp);
         }
     }
@@ -1234,7 +1211,7 @@ mod tests {
         let q = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1268,7 +1245,7 @@ mod tests {
         let c = d.new_var(-1, 1).geq(0);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         lp.enable();
 
         let lp_x = lp.bind_cp_var(x, &d);
@@ -1298,7 +1275,7 @@ mod tests {
         let q = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 10);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 3);
         lp.enable();
@@ -1384,7 +1361,7 @@ mod tests {
         let q = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1419,7 +1396,7 @@ mod tests {
         let unrelated = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1463,7 +1440,7 @@ mod tests {
         let unrelated = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1511,7 +1488,7 @@ mod tests {
         let scope = d.new_var(0, 1);
 
         let mut lp = Lp::default();
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
         let aux_a: LpVar = lp.create_auxiliary_variable(0, 1);
         let aux_b: LpVar = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1578,7 +1555,7 @@ mod tests {
 
         let mut lp = Lp::default();
         lp.options.learned_rows = true;
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
 
         let aux_a = lp.create_auxiliary_variable(0, 1);
         let aux_b = lp.create_auxiliary_variable(0, 1);
@@ -1639,7 +1616,7 @@ mod tests {
         let mut d = Domains::new();
         let mut lp = Lp::default();
         lp.options.conflict_window = 2;
-        lp.total_allowed_pivots = f64::INFINITY; // unlimited propagation
+        lp.total_work_credit = f64::INFINITY; // unlimited work credit
 
         let a = lp.create_auxiliary_variable(0, 1);
         lp.enable();
@@ -1682,8 +1659,7 @@ mod tests {
     fn test_max_work_per_propagation() {
         let mut d = Domains::new();
         let mut lp = Lp::default();
-        lp.options.work_credit_per_update = 1.0;
-        lp.options.max_work_per_propagation = 1;
+        lp.options.max_work_per_propagation = 1.0;
         lp.total_work_credit = f64::INFINITY;
 
         let x = lp.create_auxiliary_variable(0, 2);
