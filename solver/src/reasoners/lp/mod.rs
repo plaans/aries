@@ -103,15 +103,16 @@ pub struct LpOptions {
     pub adaptive_perturbations_after: Option<u64>,
     /// If positive, the simplex is limited by a work credit instead of the pivots: the credit grows by this much
     /// work (see [`aries_lp::Deadline::Work`]) for each bound update in the solver, and the checks spend it.
-    /// Unused credit is kept for later checks, up to [`Self::max_work_credit`].
+    /// Unused credit is kept for later checks, but each propagation spends at most [`Self::max_work_per_propagation`].
     ///
     /// The default value is controlled by [`LP_WORK_CREDIT_PER_UPDATE`].
     pub work_credit_per_update: f64,
-    /// Maximum work credit kept for later checks (see [`Self::work_credit_per_update`]), which bounds how long a single
-    /// check may run after a period where the LP spent less than its allowance.
+    /// Maximum work of the simplex in a single propagation, when it is limited by a work credit
+    /// (see [`Self::work_credit_per_update`]). A check that needs more goes on in the next propagations.
+    /// The idea is that a long check does not stall the CP solver, even when the LP has saved much credit.
     ///
-    /// The default value is controlled by [`LP_MAX_WORK_CREDIT`].
-    pub max_work_credit: f64,
+    /// The default value is controlled by [`LP_MAX_WORK_PER_PROPAGATION`].
+    pub max_work_per_propagation: u64,
     /// If true, a constraint is learned from each validated certificate of infeasibility (see the module doc).
     ///
     /// The default value is controlled by [`LP_LEARNED_ROWS`].
@@ -140,7 +141,7 @@ impl Default for LpOptions {
             pivots_per_decision: LP_PIVOTS_PER_DECISION.get(),
             adaptive_perturbations_after: u64::try_from(LP_ADAPTIVE_PERTURB_AFTER.get()).ok(),
             work_credit_per_update: LP_WORK_CREDIT_PER_UPDATE.get(),
-            max_work_credit: LP_MAX_WORK_CREDIT.get(),
+            max_work_per_propagation: LP_MAX_WORK_PER_PROPAGATION.get(),
             learned_rows: LP_LEARNED_ROWS.get(),
             learned_max_terms: LP_LEARNED_MAX_TERMS.get(),
             conflict_window: LP_CONFLICT_WINDOW.get(),
@@ -167,8 +168,8 @@ pub static LP_ADAPTIVE_PERTURB_AFTER: EnvParam<i64> = EnvParam::new("ARIES_LP_AD
 /// Work credit of the simplex per bound update in the solver (see [`LpOptions::work_credit_per_update`]); 0 disables it.
 pub static LP_WORK_CREDIT_PER_UPDATE: EnvParam<f64> = EnvParam::new("ARIES_LP_WORK_CREDIT_PER_UPDATE", "0");
 
-/// Maximum work credit kept for later checks (see [`LpOptions::max_work_credit`]).
-pub static LP_MAX_WORK_CREDIT: EnvParam<f64> = EnvParam::new("ARIES_LP_MAX_WORK_CREDIT", "inf");
+/// Maximum work of the simplex in a single propagation (see [`LpOptions::max_work_per_propagation`]).
+pub static LP_MAX_WORK_PER_PROPAGATION: EnvParam<u64> = EnvParam::new("ARIES_LP_MAX_WORK_PER_PROPAGATION", "10000000");
 
 /// Whether constraints are learned from the certificates of infeasibility (see [`LpOptions::learned_rows`]).
 pub static LP_LEARNED_ROWS: EnvParam<bool> = EnvParam::new("ARIES_LP_LEARNED_ROWS", "false");
@@ -727,7 +728,9 @@ impl Lp {
     /// Note that the deadline is expressed in a maximum number of pivots (or amount of work) over the entire lifetime of the reasoner.
     fn lp_deadline(&self) -> aries_lp::Deadline {
         if self.options.work_credit_per_update > 0.0 {
-            return aries_lp::Deadline::Work(self.total_work_credit.max(0.0) as u64);
+            let work = self.solver.lp.solver_stats().work();
+            let max_work = work.saturating_add(self.options.max_work_per_propagation);
+            return aries_lp::Deadline::Work((self.total_work_credit as u64).min(max_work));
         }
         let max_pivots = if self.total_allowed_pivots == f64::INFINITY {
             usize::MAX
@@ -739,16 +742,11 @@ impl Lp {
         aries_lp::Deadline::NumPivots(max_pivots)
     }
 
-    /// Grows the work credit by [`LpOptions::work_credit_per_update`] for each bound update since the last call,
-    /// keeping at most [`LpOptions::max_work_credit`] unspent.
+    /// Grows the work credit by [`LpOptions::work_credit_per_update`] for each bound update since the last call.
     fn grow_work_credit(&mut self, domains: &Domains) {
         let num_updates = domains.trail().num_total_events();
-
-        let a = self.total_work_credit
-            + self.options.work_credit_per_update * (num_updates - self.num_credited_updates) as f64;
-        let b = self.solver.lp.solver_stats().work() as f64 + self.options.max_work_credit;
-
-        self.total_work_credit = a.min(b);
+        self.total_work_credit +=
+            self.options.work_credit_per_update * (num_updates - self.num_credited_updates) as f64;
         self.num_credited_updates = num_updates;
     }
 }
@@ -1676,5 +1674,33 @@ mod tests {
         save(&mut d, &mut lp);
         assert!(lp.propagate(&mut d).is_ok());
         assert_eq!(lp.lp_level(), DecLvl::new(1));
+    }
+
+    /// With a work limit of 1 per propagation, a check that needs pivots doesn't conclude in its first propagation,
+    /// even with an unlimited work credit, and goes on in the next ones until it concludes.
+    #[test]
+    fn test_max_work_per_propagation() {
+        let mut d = Domains::new();
+        let mut lp = Lp::default();
+        lp.options.work_credit_per_update = 1.0;
+        lp.options.max_work_per_propagation = 1;
+        lp.total_work_credit = f64::INFINITY;
+
+        let x = lp.create_auxiliary_variable(0, 2);
+        let y = lp.create_auxiliary_variable(0, 2);
+        lp.enable();
+        // `x + y = 3`, which no bounds of `x` and `y` satisfy, so the simplex needs pivots
+        lp.add_linear_leq_constraint(vec![(x, -1), (y, -1)], 3, Lit::TRUE, &d);
+        lp.add_linear_leq_constraint(vec![(x, 1), (y, 1)], -3, Lit::TRUE, &d);
+
+        assert!(lp.propagate(&mut d).is_ok());
+        assert!(lp.unfinished_check);
+        for _ in 0..10 {
+            if !lp.unfinished_check {
+                break;
+            }
+            assert!(lp.propagate(&mut d).is_ok());
+        }
+        assert_eq!(lp.stats.num_feasible, 1);
     }
 }
